@@ -1,10 +1,13 @@
-import {sandboxBilling} from "../../../billing.mjs";
+import {publisher} from "../../../play.mjs";
+import {liveBilling} from "../../../billing.mjs";
 import pg from "npm:pg@8.23.1";
 import { handleRequest } from "../../../api.mjs";
 import { execute } from "../../../circle.js";
 import { verifyIdentity } from "../../../shared/auth/everyday.mjs";
 
-const billing = sandboxBilling(Deno.env.get("FAMILYBRIDGE_STRIPE_TEST_KEY"));
+const billing = liveBilling(Deno.env.get("FAMILYBRIDGE_STRIPE_LIVE_KEY"));
+const sandboxUser = Deno.env.get('FAMILYBRIDGE_SANDBOX_USER_ID');
+const play = publisher(Deno.env.get("FAMILYBRIDGE_PLAY_SERVICE_ACCOUNT"));
 const databaseUrl = Deno.env.get("FAMILYBRIDGE_DATABASE_URL");
 const databaseUser = databaseUrl ? new URL(databaseUrl).username : "";
 const pool = /^familybridge_server(\.jsnkreisuvrieigfprnm)?$/.test(databaseUser)
@@ -22,7 +25,7 @@ async function transact(uid: string, data: unknown) {
   let broken = false;
   try {
     await db.query("begin");
-    const result = await execute(db, uid, data, billing);
+    const result = await execute(db, uid, data, billing.configured && uid !== sandboxUser ? billing : undefined, play);
     await db.query("commit");
     return result;
   } catch (error) {

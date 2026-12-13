@@ -5,6 +5,9 @@ const output=new URL('./dist/',import.meta.url)
 await mkdir(output,{recursive:true})
 
 const assets=[
+  ['./public/terms.html','terms.html'],
+  ['./public/privacy.html','privacy.html'],
+  ['./public/deletion.html','deletion.html'],
   ['./public/index.html','index.html'],
   ['./public/client.js','client.js'],
   ['./node_modules/@supabase/supabase-js/dist/umd/supabase.js','supabase.js']

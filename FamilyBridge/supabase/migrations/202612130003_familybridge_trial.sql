@@ -8,11 +8,13 @@ create table familybridge.trials (
 );
 alter table familybridge.trials enable row level security;
 revoke all on familybridge.trials from public,anon,authenticated,service_role;
-grant select,insert(user_id,circle_id),update(verified_at,paid) on familybridge.trials to familybridge_server;
+grant select,insert(user_id,circle_id,ends_at,paid,verified_at),update(verified_at,paid) on familybridge.trials to familybridge_server;
 create policy trial_read on familybridge.trials for select to familybridge_server using (
  user_id=current_setting('familybridge.uid',true)::uuid or
  exists(select from familybridge.members m where m.circle_id=trials.circle_id));
 create policy trial_start on familybridge.trials for insert to familybridge_server with check (
+ ends_at<=now()+interval '336 hours' and
+ (not paid or (ends_at<=now() and exists(select from familybridge.billing_customers))) and
  user_id=current_setting('familybridge.uid',true)::uuid and
  exists(select from familybridge.members m where m.circle_id=trials.circle_id and slot=0));
 create policy trial_verify on familybridge.trials for update to familybridge_server using (

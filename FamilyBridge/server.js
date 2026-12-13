@@ -16,6 +16,9 @@ const pool=useEdge?null:new pg.Pool({database:'postgres',max:5,connectionTimeout
 pool?.on('error',()=>console.error('Database connection lost'))
 const read=path=>readFileSync(new URL(path,import.meta.url))
 const files=new Map([
+  ['/terms.html',read('./public/terms.html')],
+  ['/privacy.html',read('./public/privacy.html')],
+  ['/deletion.html',read('./public/deletion.html')],
   ['/',read('./public/index.html')],
   ['/client.js',read('./public/client.js')],
   ['/supabase.js',read('./node_modules/@supabase/supabase-js/dist/umd/supabase.js')],
@@ -41,7 +44,7 @@ const server=http.createServer(async(req,res)=>{
   res.setHeader('Content-Security-Policy',contentSecurityPolicy)
   const route=req.url.split('?')[0]
   if(req.method==='GET'&&files.has(route)){
-    res.setHeader('Content-Type',(route==='/'?'text/html':'text/javascript')+'; charset=utf-8')
+    res.setHeader('Content-Type',(route==='/'||route.endsWith('.html')?'text/html':'text/javascript')+'; charset=utf-8')
     return res.end(files.get(route))
   }
   res.setHeader('Content-Type','application/json')

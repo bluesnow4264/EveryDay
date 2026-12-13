@@ -9,7 +9,7 @@
   "scripts": {
     "build": "node build-web.mjs",
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test --test-concurrency=1"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.119.0",

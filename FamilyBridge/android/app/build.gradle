@@ -1,0 +1,28 @@
+plugins { id 'com.android.application' version '8.10.1' }
+def reviewMode=project.hasProperty('offlineReview')
+android {
+ namespace 'app.everyday.familybridge'
+ compileSdk 36
+ defaultConfig {
+  applicationId reviewMode ? 'app.everyday.familybridge.review' : 'app.everyday.familybridge'
+  manifestPlaceholders = [callbackScheme: reviewMode ? 'app.everyday.familybridge.review' : 'app.everyday.familybridge',appLabel:reviewMode ? 'FamilyBridge Review' : 'FamilyBridge']
+  minSdk 26
+  targetSdk 36
+  versionCode 4
+  versionName '1.1.0'
+ }
+ sourceSets.main.assets.srcDir layout.buildDirectory.dir('web')
+}
+dependencies { implementation 'com.android.billingclient:billing:9.2.1' }
+tasks.register('webAssets', Sync) {
+ from('../../dist'){include 'index.html','client.js','config.js','supabase.js'; if(reviewMode)exclude 'config.js'}
+ if(reviewMode)from('../../android-preview/preview-config.js'){rename { 'config.js' }}
+ into layout.buildDirectory.dir('web')
+ doFirst { if(!file('../../dist/config.js').exists()) throw new GradleException('Run npm run build first') }
+}
+preBuild.dependsOn webAssets
+
+configurations.configureEach {
+ exclude group:'org.jetbrains.kotlin',module:'kotlin-stdlib-jdk7'
+ exclude group:'org.jetbrains.kotlin',module:'kotlin-stdlib-jdk8'
+}

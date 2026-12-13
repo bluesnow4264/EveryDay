@@ -15,6 +15,10 @@ test('sign-in, sample navigation, reusable titles and recurrence',async()=>{
  assert.match(elements['#main'].innerHTML,/>Log in with email</)
  assert.match(elements['#main'].innerHTML,/>Register with email</)
  assert.match(elements['#main'].innerHTML,/Continue with Google/)
+ assert.match(elements['#main'].innerHTML,/Terms of Use/)
+ const pageHtml=readFileSync(new URL('../public/terms.html',import.meta.url),'utf8')
+ assert.equal(run('termsBody'),pageHtml.split('<article>')[1].split('</article>')[0])
+ assert.match(run('termsPanel'),/gross negligence/)
  run('showSample()')
  for(let page=0;page<5;page++)run('go('+page+')')
  assert.equal(run("taskTitles('grocer')[0]"),'Pick up groceries')
@@ -38,6 +42,14 @@ test('Android preview opens the sample family without an auth client', async () 
  vm.runInContext('showSample(); go(4)', context)
  assert.match(elements['#main'].innerHTML, /Family members/)
  assert.doesNotMatch(elements['#main'].innerHTML, /Start your own circle/)
+ elements.dialog.showModal=()=>{}
+ elements.form.querySelector=()=>null
+ await vm.runInContext('agendaView()',context)
+ assert.match(elements.form.innerHTML,/library books/)
+ assert.match(elements.form.innerHTML,/groceries/)
+ await vm.runInContext('selectCircle(1)',context)
+ assert.match(elements['#main'].innerHTML,/library books/)
+ assert.doesNotMatch(elements['#main'].innerHTML,/groceries/)
 })
 
 test('email login and registration preserve passwords and Google uses the app callback', async () => {
@@ -88,9 +100,11 @@ test('email login and registration preserve passwords and Google uses the app ca
  const run = source => vm.runInContext(source, context)
  await run(readFileSync(new URL('../public/client.js', import.meta.url), 'utf8'))
  run('emailAuth()')
+ assert.match(elements.form.innerHTML,/Continue with Google/)
  assert.match(elements.form.innerHTML, /autocomplete="current-password"/)
  await elements.form.onsubmit({preventDefault() {}})
  run('emailAuth(true)')
+ assert.match(elements.form.innerHTML,/Continue with Google/)
  assert.match(elements.form.innerHTML, /autocomplete="new-password"/)
  await elements.form.onsubmit({preventDefault() {}})
  assert.match(elements['#main'].innerHTML, /Check your email/)
@@ -104,6 +118,22 @@ test('email login and registration preserve passwords and Google uses the app ca
   ['register', 'person@example.com', ' a password ', redirect],
   ['oauth', 'google', redirect]
  ])
+ let opened, exchanged, reloaded=false
+ context.FamilyPlay={openGoogle(url){opened=url},takeGoogleCode(){return 'test-code'}}
+ context.location.reload=()=>{reloaded=true}
+ context.authClient.auth.signInWithOAuth=async({options})=>{
+  assert.equal(options.redirectTo,'app.everyday.familybridge://auth/callback')
+  assert.equal(options.skipBrowserRedirect,true)
+  return {data:{url:'https://auth.example/auth/v1/authorize'}}
+ }
+ context.authClient.auth.exchangeCodeForSession=async code=>{exchanged=code;return {error:null}}
+ const mobile=vm.createContext({...context})
+ await vm.runInContext(readFileSync(new URL('../public/client.js',import.meta.url),'utf8'),mobile)
+ assert.match(elements['#main'].innerHTML,/Continue with Google/)
+ await vm.runInContext('continueWithGoogle({})',mobile)
+ assert.equal(opened,'https://auth.example/auth/v1/authorize')
+ assert.equal(exchanged,'test-code')
+ assert.equal(reloaded,true)
 })
 
 test('sync backs off while idle and sends the latest circle version', async () => {

@@ -1,6 +1,12 @@
-## FamilyBridge Plus sandbox
+## FamilyBridge Plus on Supabase
 
-Set FAMILYBRIDGE_STRIPE_TEST_KEY only in the backend secret store for the EveryDay sandbox. Allow customer creation, checkout session creation and listing, and subscription reads. Checkout returns to the FamilyBridge workers.dev origin in billing.mjs. Use fictional data. An active approved monthly or yearly subscription linked by authenticated user ID allows circle creation. Joining by invitation remains free. An eligible account can explicitly start one 14-day trial when creating its circle. The database controls the deadline. No card or automatic billing is involved. The organizer sees in-app reminders at three days and one day left. After expiry, members can read and finish tasks, and organizers can revoke access. Planning resumes with verified Plus. Stripe status for trial circles is cached for up to five minutes and refreshed on organizer reload. Circles created outside the trial retain their existing behavior.
+The hosted function reads FAMILYBRIDGE_STRIPE_LIVE_KEY from server secrets. A missing or test key disables checkout. Keep sandbox customer mappings separate from production. If migrating the original test installation, exclude the QA user with FAMILYBRIDGE_SANDBOX_USER_ID before switching to live billing. The local Node service uses the sandbox. Never connect a sandbox service to the live database.
+
+Live checkout validates product, price, currency, amount and interval. Enable Stripe customer portal cancellation. The backend uses Customers, Checkout Sessions, Billing Portal Sessions, Prices and Subscriptions. Never send a server key to the frontend.
+
+## Local FamilyBridge Plus sandbox
+
+Set FAMILYBRIDGE_STRIPE_TEST_KEY only in the backend secret store for the EveryDay sandbox. Allow customer creation, checkout session creation and listing, and subscription reads. Checkout returns to the FamilyBridge workers.dev origin in billing.mjs. Use fictional data. An active approved monthly or yearly subscription linked by authenticated user ID allows circle creation. Joining by invitation remains free. An eligible account can explicitly start one 14-day trial when creating its circle. The database controls the deadline. No card or automatic billing is involved. The organizer sees in-app reminders at three days and one day left. After expiry, members can read and finish tasks, and organizers can revoke access. Planning resumes with verified Plus. Stripe status for trial circles is cached for up to five minutes and refreshed on organizer reload. New direct purchases use the same renewal check without a free period. Pre-existing circles retain their existing behavior.
 
 ## Update for an existing installation
 
