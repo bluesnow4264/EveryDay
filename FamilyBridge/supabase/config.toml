@@ -1,0 +1,2 @@
+[functions.familybridge]
+verify_jwt = false

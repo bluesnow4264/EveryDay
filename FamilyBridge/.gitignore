@@ -2,3 +2,6 @@ node_modules/
 .env*
 *.pem
 *.log
+/android-preview/build/
+/dist/
+/.wrangler/

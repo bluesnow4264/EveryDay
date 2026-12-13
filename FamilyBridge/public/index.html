@@ -16,9 +16,42 @@
 #pastTitles button+button{border-top:1px solid var(--line)}
 #pastTitles button:focus-visible{outline-offset:-3px}
 #pastTitles small{display:block;padding:12px}
+
+.overview,.tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.overview{padding:17px 24px}
+.overview>div{flex:1;min-width:180px;margin-right:16px}
+.overview progress{display:block;width:100%;height:10px;margin-top:6px;accent-color:#188565}
+.overview .danger{background:#fff1ed}
+.tools{margin:18px 0 12px}
+.tools input,.tools select{margin:0;min-width:0;min-height:44px}
+.tools input{flex:1 1 175px}
+.tools select{width:auto;max-width:100%}
+#syncStatus{background:#fff4d6;padding:10px;text-align:center;color:#744900}
+button:focus-visible{outline:3px solid #326ada;outline-offset:2px}
+button:disabled{cursor:wait;opacity:.65}
+#main .welcome{margin-top:clamp(28px,8vh,90px);padding:clamp(28px,5vw,72px)}
+.welcome .line{display:grid;grid-template-columns:1fr 1fr;max-width:475px}
+.welcome .line button{border:1px solid #c6d8fa;min-height:48px}
+.welcome .line button.primary{background:var(--blue);color:white;border-color:var(--blue)}
+.welcome .line button:first-child:last-child{grid-column:1/-1}
+.welcome .art{height:100%;object-fit:contain}
+#results>small{display:block;margin-bottom:6px}
+@media(max-width:800px){
+ #main .welcome{margin-top:18px;padding:26px 19px 145px}
+ .welcome .line{grid-template-columns:1fr}
+ .welcome .art{height:155px;top:auto;bottom:0}
+ nav:empty{display:none}
+ .overview{padding:16px;gap:7px}
+ .overview>div{flex-basis:100%;margin:0 0 6px}
+ .overview button{padding:10px;font-size:14px}
+ .tools{gap:7px}
+ .tools input,.tools select{font-size:16px}
+ .tools input{flex-basis:145px}
+ .tools select{max-width:47%}
+}
 </style>
 <header><div class="wrap"><button class="logo" onclick="if(s)go(0)"><svg width="39" height="39" viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#285acb"/><path d="M6 28Q20 4 34 28M7 32Q20 12 33 32" fill="none" stroke="white" stroke-width="2.6"/><path fill="#ffcc99" d="M20 15C8 8 18 4 20 8C23 4 32 8 20 15"/></svg>FamilyBridge</button><nav></nav><div id="profile" class="line"></div></div></header>
-<main id="main"></main><dialog><div class="row"><h2 id="title"></h2><button onclick="dlg.close()" aria-label="Close">✕</button></div><form></form><p id="error" role="alert"></p></dialog><div id="toast" role="status" hidden></div>
+<div id="syncStatus" role="status" hidden></div><main id="main"></main><dialog aria-labelledby="title"><div class="row"><h2 id="title"></h2><button onclick="dlg.close()" aria-label="Close">✕</button></div><form></form><p id="error" role="alert"></p></dialog><div id="toast" role="status" hidden></div>
 <template id="land"><svg class="art" viewBox="0 0 700 250" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
 <defs><linearGradient id="fade"><stop stop-color="#e5efff"/><stop offset=".32" stop-color="#e5efff" stop-opacity="0"/></linearGradient><g id="tree"><path d="M0 0Q-34 0 -18 -54Q0 -122 18 -55Q35 -3 0 0" fill="currentColor"/><path d="M0 12V-53M0 -15L12 -36M0 -25L-10 -41" fill="none" stroke="#274c63" stroke-width="2"/></g><g id="pine"><path d="M0 0V-88" stroke="#31546b" stroke-width="4"/><path fill="currentColor" d="M0 -110L-18 -58H-10L-28 -28H-15L-32 -6H32L15 -28H28L10 -58H18Z"/></g></defs>
 <circle cx="475" cy="77" r="48" fill="#ffcf86"/><path fill="white" opacity=".83" d="M125 79q6 -14 25 -11q21 -41 58 0q32 -5 32 11M510 57q11 -9 21 -7q18 -32 44 -3q29 -3 32 10"/>

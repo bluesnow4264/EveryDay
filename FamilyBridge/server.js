@@ -1,28 +1,32 @@
+import {sandboxBilling} from './billing.mjs'
 import http from 'node:http'
 import {readFileSync} from 'node:fs'
 import pg from 'pg'
-import {verifyIdentity,url,publishableKey} from './shared/auth/everyday.mjs'
+import {verifyIdentity} from './shared/auth/everyday.mjs'
+import {browserConfig,contentSecurityPolicy} from './shared/web-config.mjs'
 import {execute} from './circle.js'
 
 const env=process.env
-if(!/^familybridge_server(\.jsnkreisuvrieigfprnm)?$/.test(env.PGUSER||'') ||
-   !env.PGPASSWORD || !env.PGHOST) throw Error('Set FamilyBridge PGUSER, PGHOST and PGPASSWORD. See README.')
-const pool=new pg.Pool({database:'postgres',max:5,connectionTimeoutMillis:8000,
+const billing=sandboxBilling(env.FAMILYBRIDGE_STRIPE_TEST_KEY)
+const useEdge=env.FAMILYBRIDGE_USE_EDGE==='true'
+if(!useEdge&&(!/^familybridge_server(\.jsnkreisuvrieigfprnm)?$/.test(env.PGUSER||'') ||
+   !env.PGPASSWORD || !env.PGHOST)) throw Error('Set FamilyBridge PGUSER, PGHOST and PGPASSWORD. See README.')
+const pool=useEdge?null:new pg.Pool({database:'postgres',max:5,connectionTimeoutMillis:8000,
   ssl:{rejectUnauthorized:true,...(env.PG_CA_FILE?{ca:readFileSync(env.PG_CA_FILE,'utf8')}:{})}})
-pool.on('error',()=>console.error('Database connection lost'))
+pool?.on('error',()=>console.error('Database connection lost'))
 const read=path=>readFileSync(new URL(path,import.meta.url))
 const files=new Map([
   ['/',read('./public/index.html')],
   ['/client.js',read('./public/client.js')],
   ['/supabase.js',read('./node_modules/@supabase/supabase-js/dist/umd/supabase.js')],
-  ['/config.js','const authClient=supabase.createClient('+JSON.stringify(url)+','+JSON.stringify(publishableKey)+', {auth:{storageKey:"familybridge-auth",flowType:"pkce"}})']
+  ['/config.js',browserConfig(useEdge)]
 ])
 async function transact(uid,data){
   const db=await pool.connect()
   let broken=false
   try{
     await db.query('begin')
-    const result=await execute(db,uid,data)
+    const result=await execute(db,uid,data,billing)
     await db.query('commit')
     return result
   }catch(err){
@@ -34,7 +38,7 @@ const server=http.createServer(async(req,res)=>{
   res.setHeader('Cache-Control','no-store')
   res.setHeader('X-Content-Type-Options','nosniff')
   res.setHeader('Referrer-Policy','no-referrer')
-  res.setHeader('Content-Security-Policy',"default-src 'self'; connect-src 'self' "+url+"; script-src 'self'; script-src-attr 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+  res.setHeader('Content-Security-Policy',contentSecurityPolicy)
   const route=req.url.split('?')[0]
   if(req.method==='GET'&&files.has(route)){
     res.setHeader('Content-Type',(route==='/'?'text/html':'text/javascript')+'; charset=utf-8')
@@ -42,7 +46,7 @@ const server=http.createServer(async(req,res)=>{
   }
   res.setHeader('Content-Type','application/json')
   const fail=(status,error)=>res.writeHead(status).end(JSON.stringify({error}))
-  if(route!=='/api'||req.method!=='POST')return fail(404,'Not found')
+  if(!pool||route!=='/api'||req.method!=='POST')return fail(404,'Not found')
   try{
     const token=/^Bearer ([^ ]+)$/.exec(req.headers.authorization||'')?.[1]
     const uid=await verifyIdentity(token)

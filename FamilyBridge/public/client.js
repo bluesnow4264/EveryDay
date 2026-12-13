@@ -4,7 +4,8 @@ const icon=(n,w=20)=>`<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="
 const nav=['Home','Tasks','Calendar','Updates','Family'],cats=['Ride','Shopping','Visit','Call','Meal','Tasks'],colors=['#e7efff;color:#386ada','#ddf5ec;color:#217861','#ffebee;color:#bf5169','#ece7ff;color:#7052ba','#fff0db;color:#b36020','#e3f1f9;color:#287295']
 const day=(n=0,start=new Date())=>{let d=new Date(start);d.setDate(d.getDate()+n);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')},date=s=>new Date(s+'T12:00:00'),fmt=(s,o={month:'short',day:'numeric'})=>date(s).toLocaleDateString('en-US',o),when=s=>s===day()?'Today':s===day(1)?'Tomorrow':fmt(s),clock=t=>t?new Date('2000-01-01T'+t).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}):'Any time'
 const sample=()=>({care:'Mom',people:['Sarah','Daniel','Emily','James'],tasks:[['Drive Mom to physical therapy','10:00',0,1,0,'Pick her up 20 minutes early.'],['Pick up groceries','14:00',1,-1,0,'Milk, bananas, oatmeal and tea.'],['Evening check-in','18:30',3,0,0,'Ask how her afternoon went.'],['Bring dinner over','17:30',4,-1,1,'Something easy to reheat.'],['Visit Mom in the garden','11:00',2,2,1,''],['Take out recycling','08:00',5,3,0,'',true]].map(([title,time,cat,owner,n,notes,done=false])=>({title,time,cat,owner,date:day(n),notes,done})),posts:[{from:2,at:Date.now()-1200000,text:'Mom and I took a little walk this morning. She made it all the way to the rose garden! 🌷',likes:[1,3],replies:[{from:1,text:'She loves those roses!'}]},{from:1,at:Date.now()-7200000,text:'I’ve got the ride to physical therapy covered. I’ll pick Mom up at 9:40.',likes:[2],replies:[]}]})
-const store=localStorage,inviteKey='familybridge-invite'
+const store=(()=>{try{return localStorage}catch{return {getItem(k){return this[k]},setItem(k,v){this[k]=v},removeItem(k){delete this[k]},temporary:true}}})(),inviteKey='familybridge-invite'
+const offlinePreview=typeof FAMILYBRIDGE_OFFLINE_PREVIEW!=='undefined'&&FAMILYBRIDGE_OFFLINE_PREVIEW===true
 if(/^#invite=[a-f0-9]{64}$/.test(location.hash)){
  store.setItem(inviteKey,location.hash.slice(8))
  history.replaceState(null,'','/')
@@ -14,9 +15,16 @@ function notify(msg){clearTimeout(timer);$('#toast').hidden=false;$('#toast').te
 async function api(op,data={}){
  const {data:{session}}=await authClient.auth.getSession()
  if(!session||session.user.id!==identity){location.replace('/');throw Error('Session changed.')}
- const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token},body:JSON.stringify({op,...data})})
+ const edge=typeof FAMILYBRIDGE_EDGE==='undefined'?null:FAMILYBRIDGE_EDGE
+ const headers={'Content-Type':'application/json',Authorization:'Bearer '+session.access_token}
+ if(edge)headers.apikey=edge.publishableKey
+ const r=await fetch(edge?.url??'/api',{method:'POST',headers,body:JSON.stringify({op,...data}),...(typeof AbortSignal!=='undefined'?{signal:AbortSignal.timeout(16000)}:{})})
  const a=await r.json()
- if(!r.ok)throw Error(a.error||'Please try again.')
+ if(!r.ok){
+  if(r.status===401)throw Error('Your session could not be verified. Sign out and try again.')
+  if(r.status===410)store.removeItem(inviteKey)
+  throw Object.assign(Error(a.error||'Please try again.'),{status:r.status})
+ }
  return a
 }
 function warn(e){if(dlg.open)$('#error').textContent=e.message;else notify(e.message)}
@@ -24,10 +32,63 @@ async function change(fn,msg){
  if(busy)return;busy=true;let next=structuredClone(s)
  try{fn(next);if(demo){store.fbSample=JSON.stringify(next);s=next}else s=(await api('save',{state:next,version:s.version})).state
  dlg.close();render();if(msg)notify(msg)
- }catch(e){if(!demo){dlg.close();await sync()}warn(e)}finally{busy=false}
+ }catch(e){
+  if(e.status===409&&dlg.open){
+   $('#error').textContent='Your circle changed. Copy any edits you want to keep, then refresh and try again.'
+   const refresh=document.createElement('button')
+   refresh.type='button'
+   refresh.textContent='Refresh circle'
+   refresh.onclick=()=>{dlg.close();sync()}
+   $('#error').append(refresh)
+  }else{
+   if(!demo&&!dlg.open){busy=false;await sync()}
+   warn(e)
+  }
+ }finally{busy=false}
 }
-async function sync(){if(demo||!s)return;try{let a=await api('read');if(!a.state)return location.reload();if(a.state.version>s.version&&!dlg.open&&!demo){s=a.state;me=a.me;render()}}catch(e){warn(e)}}
-function go(n,f=0){page=n;filter=f;selected=day();dlg.close();render();window.scrollTo(0,0)}
+async function sync(){
+ if(demo||!s)return
+ try{
+  const a=await api('read',{version:s.version})
+  syncStatus()
+  if('trial' in a&&JSON.stringify(a.trial)!==JSON.stringify(trial)){
+   trial=a.trial
+   if(a.unchanged)render()
+  }
+  if(a.unchanged)return
+  if(!a.state)return location.reload()
+  if(a.state.version>s.version&&!dlg.open&&!demo&&!busy){
+   const input=document.activeElement,searching=input?.type==='search'
+   const caret=searching?input.selectionStart:0
+   s=a.state;me=a.me;render()
+   if(searching){const field=$('.tools input');field?.focus();field?.setSelectionRange(caret,caret)}
+  }
+ }catch(e){syncStatus('Could not sync. Showing the last saved schedule. Retrying automatically.')}
+}
+function startPolling(){
+ const activeInterval=15000,idleInterval=60000
+ let lastActivity=Date.now(),lastPoll=lastActivity,polling=false
+ const markActivity=()=>{lastActivity=Date.now()}
+ for(const event of ['pointerdown','keydown','scroll'])document.addEventListener(event,markActivity,true)
+
+ async function poll(){
+  if(!s||busy||dlg.open||document.hidden)return
+  if(seen!==day()){seen=day();render()}
+  if(demo||polling)return
+  const now=Date.now()
+  if(now-lastActivity>=idleInterval&&now-lastPoll<idleInterval)return
+  lastPoll=now
+  polling=true
+  try{await sync()}finally{polling=false}
+ }
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)return
+  markActivity()
+  if(Date.now()-lastPoll>=activeInterval)void poll()
+ })
+ setInterval(poll,activeInterval)
+}
+function go(n,f=0){searchTerm='';due='all';page=n;filter=f;selected=day();dlg.close();render();window.scrollTo(0,0)}
 const btn=(content,action,cl='',label='')=>`<button type="button" class="${cl}" onclick="${action}" ${label?'aria-label="'+esc(label)+'"':''}>${content}</button>`
 const memberName=i=>esc(s.people[i]),who=i=>i===me?'You':memberName(i)
 function face(i,w=36){
@@ -37,7 +98,7 @@ function face(i,w=36){
 function task(t){
  const i=t.index??s.tasks.indexOf(t),own=t.owner,d=t.done
  const args=t.slot?i+',&quot;'+t.slot+'&quot;':String(i),details=t.slot?'oneDate('+args+')':'edit('+i+')'
- return `<div class="item">${btn(d?icon('check',16):'','toggle('+args+')','check '+(d?'done':''),(d?'Reopen ':'Complete ')+t.title)}<span class="tile" style="background:${colors[t.cat]}">${icon(cats[t.cat],22)}</span>${btn('<span class="'+(d?'strike':'')+'">'+esc(t.title)+'</span><small class="'+(!d&&t.date<day()?'today':'')+'">'+when(t.date)+' · '+clock(t.time)+(t.repeat?' · ↻ '+repeats[t.repeat]:'')+'</small>',details,'task grow')}${own<0?btn('I can help','claim('+args+')','claim'):btn(face(own,29)+'<span>'+who(own)+'</span>',details,'person','Assigned to '+s.people[own])}</div>`
+ return `<div class="item">${btn(d?icon('check',16):'','toggle('+args+')','check '+(d?'done':''),(d?'Reopen ':'Complete ')+t.title)}<span class="tile" style="background:${colors[t.cat]}">${icon(cats[t.cat],22)}</span>${btn('<span class="'+(d?'strike':'')+'">'+esc(t.title)+'</span><small class="'+(!d&&t.date<day()?'today':'')+'">'+when(t.date)+' · '+clock(t.time)+(t.repeat?' · ↻ '+repeats[t.repeat]:'')+'</small>',details,'task grow')}${own<0?limited()?'':btn('I can help','claim('+args+')','claim'):btn(face(own,29)+'<span>'+who(own)+'</span>',details,'person','Assigned to '+s.people[own])}</div>`
 }
 
 const repeats=['Does not repeat','Daily','Weekly','Monthly','Yearly']
@@ -70,7 +131,7 @@ function project(tasks,view,focus,now){
   if(![1,2,3,4].includes(t.repeat)||!/^\d{4}-\d{2}-\d{2}$/.test(t.date)||!Number.isFinite(+date(t.date)))return
   const dates=new Set()
   const add=d=>{if(/^\d{4}-\d{2}-\d{2}$/.test(d)&&atDate(t,d))dates.add(d)}
-  if(view===2||view===4){
+  if(view===1||view===2||view===4){
    const first=view===2?day(-date(focus).getDay(),date(focus)):now
    const last=day(6,date(first))
    for(let n=firstIndex(t,first);;n++){
@@ -103,8 +164,9 @@ function instance(t,d){
  return t.instances[d]??={owner:t.owner,done:false}
 }
 function toggle(i,d){
+ if(limited()&&(d?atDate(s.tasks[i],d):s.tasks[i]).done)return notify('Completed tasks cannot be reopened while planning is paused.')
  const done=d?atDate(s.tasks[i],d).done:s.tasks[i].done
- change(a=>{let t=instance(a.tasks[i],d);t.done=!t.done;if(t.done&&d)Object.assign(t,{title:a.tasks[i].title,cat:a.tasks[i].cat,time:t.time??a.tasks[i].time,notes:t.notes??a.tasks[i].notes});if(t.done&&t.owner<0)t.owner=me},done?'Task reopened':'Completed · Thank you!')
+ change(a=>{let t=instance(a.tasks[i],d);t.done=!t.done;if(t.done&&d)Object.assign(t,{title:a.tasks[i].title,cat:a.tasks[i].cat,time:t.time??a.tasks[i].time,notes:t.notes??a.tasks[i].notes});if(t.done&&t.owner<0)t.owner=me;if(!t.done&&a.retired?.includes(t.owner))t.owner=-1},done?'Task reopened':'Completed · Thank you!')
 }
 function claim(i,d){change(a=>{instance(a.tasks[i],d).owner=me;if(filter===2)filter=1},'Added to your tasks')}
 function retainHistory(a,t){
@@ -115,10 +177,12 @@ function retainHistory(a,t){
 function stopSeries(i){
  modal('Stop repeating?', '<p class="spaced">All open occurrences will be removed. Completed tasks stay in your history.</p>', 'Stop repeating',()=>change(a=>{retainHistory(a,a.tasks[i]);a.tasks.splice(i,1)},'Repeats stopped'))
 }
+function viewOnly(t){modal(t.title,'<p>'+esc(t.notes||'No notes')+'</p><p>Planning is paused. Use the check mark to finish an open task.</p>')}
 function oneDate(i,d){
+ if(limited())return viewOnly(atDate(s.tasks[i],d))
  const t=atDate(s.tasks[i],d)
  modal(t.title,'<p class="quiet spaced">'+fmt(d,{weekday:'long',month:'long',day:'numeric',year:'numeric'})+' · '+repeats[t.repeat]+'</p>'+
- choose('Who can help?','owner',[[-1,'Open to anyone'],...s.people.map((v,j)=>[j,j===me?v+' (you)':v])],t.owner)+
+ choose('Who can help?','owner',[[-1,'Open to anyone'],...currentMembers().map(([j,v])=>[j,j===me?v+' (you)':v])],t.owner)+
  field('Time (optional)','time',t.time,'time','')+area('Notes (optional)',t.notes,false)+
  btn('Edit entire series','edit('+i+')','full soft')+
  btn('Skip this date','skipDate('+i+',&quot;'+d+'&quot;)','full danger'),
@@ -141,33 +205,51 @@ const list=(arr,empty='No tasks here yet.')=>arr.map(task).join('')||'<div class
 function tabs(){return '<div class="line tabs">'+['All','Mine','Needs help','Done'].map((x,n)=>btn(x,'filter='+n+';render()',filter===n?'on':'')).join('')+'</div>'}
 function post(p,i){
  let mins=Math.floor((Date.now()-p.at)/60000),ago=mins<1?'Just now':mins<60?mins+' min ago':mins<1440?Math.floor(mins/60)+' hr ago':fmt(day(0,p.at)),liked=p.likes.includes(me)
- return `<article class="post"><div class="line">${face(p.from,40)}<div class="grow"><strong>${who(p.from)}</strong><br><time>${ago}</time></div>${p.from===me?btn(icon('edit',17),'compose('+i+')','','Edit update'):''}</div><p>${esc(p.text)}</p><div class="row">${btn(icon('Visit',17)+' '+(p.likes.length||'Like'),'heart('+i+')',liked?'liked':'','Like update')}${btn(icon('Updates',16)+' Reply','reply('+i+')')}${btn(icon('plus',16)+' Task','edit(-1,'+i+')','','Make a task from this update')}</div>${p.replies.map(r=>'<div class="reply"><b>'+who(r.from)+'</b> '+esc(r.text)+'</div>').join('')}</article>`
+ return `<article class="post"><div class="line">${face(p.from,40)}<div class="grow"><strong>${who(p.from)}</strong><br><time>${ago}</time></div>${!limited()&&p.from===me?btn(icon('edit',17),'compose('+i+')','','Edit update'):''}</div><p>${esc(p.text)}</p><div class="row">${limited()?'':btn(icon('Visit',17)+' '+(p.likes.length||'Like'),'heart('+i+')',liked?'liked':'','Like update')}${limited()?'':btn(icon('Updates',16)+' Reply','reply('+i+')')}${limited()?'':btn(icon('plus',16)+' Task','edit(-1,'+i+')','','Make a task from this update')}</div>${p.replies.map(r=>'<div class="reply"><b>'+who(r.from)+'</b> '+esc(r.text)+'</div>').join('')}</article>`
 }
 function heart(i){change(a=>{let p=a.posts[i];p.likes=p.likes.includes(me)?p.likes.filter(x=>x!==me):[...p.likes,me]})}
 function render(){
- const tasks=project(s.tasks,page,selected,day()).sort((a,b)=>(a.date+(a.time||'24')).localeCompare(b.date+(b.time||'24'))),open=tasks.filter(t=>!t.done),help=open.filter(t=>t.owner<0),today=open.filter(t=>t.date===day()),filtered=tasks.filter(t=>[!t.done,!t.done&&t.owner===me,!t.done&&t.owner<0,t.done][filter])
+ const tasks=project(s.tasks,page,selected,day()).sort(sortTasks),open=tasks.filter(t=>!t.done),help=open.filter(t=>t.owner<0),today=open.filter(t=>t.date===day()),filtered=tasks.filter(inTab)
  $('nav').innerHTML=nav.map((x,i)=>btn(icon(x)+x,'go('+i+')',i===page?'on':'')).join('')
  $('#profile').innerHTML=btn(face(me,38)+icon('down',16),'profile()','','Profile and family settings')
  let add=btn(icon('plus')+'Add task','edit()','primary'),share=btn(icon('Updates')+'Share update','compose()','primary'),care=esc(s.care)
+ if(limited())add=share=''
  const updates='<section><div class="row" style="margin-bottom:15px"><h2>Family updates</h2>'+ (page?share:btn('View all','go(3)','text'))+'</div>'+(s.posts.slice(0,page?undefined:2).map(post).join('')||'<div class="empty">Share a note about your latest visit.</div>')+'</section>'
- const family='<section><div class="row"><h2>Care circle</h2>'+btn('Manage','go(4)','text')+'</div><div class="line spaced"><div class="stack">'+s.people.slice(0,5).map((_,i)=>face(i,39)).join('')+'</div><small style="margin-left:7px">'+s.people.length+' caring for '+care+'</small></div></section>'
+ const family='<section><div class="row"><h2>Care circle</h2>'+btn('Manage','go(4)','text')+'</div><div class="line spaced"><div class="stack">'+currentMembers().slice(0,5).map(([i])=>face(i,39)).join('')+'</div><small style="margin-left:7px">'+currentMembers().length+' caring for '+care+'</small></div></section>'
  let html=''
- if(!page)html=`<div class="hero">${$('#land').innerHTML}<div class="eyebrow">${fmt(day(),{weekday:'long',month:'long',day:'numeric'})}</div><h1>Hi, ${esc(s.people[me].split(' ')[0])}!</h1><p>${today.length?today.length+' '+(today.length===1?'task':'tasks')+' for '+care+' today':'All caught up for '+care+' today'}${help.length?' · '+help.length+' need'+(help.length===1?'s':'')+' a volunteer':''}</p><div class="line">${add}${btn(icon('Updates')+'Share update','compose()')}</div></div>
- <div class="grid"><div><section><div class="row"><h2>Upcoming tasks</h2>${btn('View all','go(1,filter)','text')}</div>${tabs()}${list(filtered.slice(0,5),'Nothing pending in this view.')}</section>${family}</div><div>${updates}</div></div>`
- if(page===1)html='<div class="row spaced"><h1>Tasks</h1>'+add+'</div><section>'+tabs()+list(filtered)+'</section>'
+ if(!page)html=`<div class="hero">${$('#land').innerHTML}<div class="eyebrow">${fmt(day(),{weekday:'long',month:'long',day:'numeric'})}</div><h1>Hi, ${esc(s.people[me].split(' ')[0])}!</h1><p>${today.length?today.length+' '+(today.length===1?'task':'tasks')+' for '+care+' today':'No open tasks for '+care+' today'}${help.length?' · '+help.length+' need'+(help.length===1?'s':'')+' a volunteer':''}</p><div class="line">${add}${limited()?'':btn(icon('Updates')+'Share update','compose()')}</div></div>
+ ${overview(tasks)}<div class="grid"><div><section><div class="row"><h2>Upcoming tasks</h2>${btn('View all','go(1,filter)','text')}</div>${tabs()}${list(filtered.slice(0,5),'Nothing pending in this view.')}</section>${family}</div><div>${updates}</div></div>`
+ if(page===1)html='<div class="row spaced"><h1>Tasks</h1>'+add+'</div><section>'+tabs()+filters(filtered)+'</section>'
  if(page===2){
  const start=day(-date(selected).getDay(),date(selected))
  html='<div class="row spaced"><h1>Calendar</h1>'+add+'</div><section><div class="row">'+btn(icon('left'),'shiftDate(-7)','','Previous week')+'<b>'+fmt(selected,{month:'long',year:'numeric'})+'</b>'+btn(icon('right'),'shiftDate(7)','','Next week')+'</div><div class="days">'+Array.from({length:7},(_,i)=>{let d=day(i,date(start));return btn(fmt(d,{weekday:'short'})+'<b>'+date(d).getDate()+'</b><span class="dot" style="opacity:'+Number(tasks.some(t=>t.date===d))+'"></span>',"selected='"+d+"';render()",selected===d?'on':'')}).join('')+'</div><div class="row spaced"><h3>'+fmt(selected,{weekday:'long',month:'short',day:'numeric'})+'</h3>'+'<div class="line"><input type="date" aria-label="Jump to date" style="width:150px;margin:0;padding:6px" value="'+selected+'" min="1900-01-01" max="9999-12-31" onchange="if(this.value && this.validity.valid){selected=this.value;render()}">'+btn('Today','go(2)','soft')+'</div>'+'</div>'+list(tasks.filter(t=>t.date===selected),'No plans for this day.')+'</section>'
  }
  if(page===3)html='<div style="height:26px"></div>'+updates
- if(page===4)html='<h1 class="spaced">'+care+'’s care circle</h1><section><div class="row"><h2>Family members</h2>'+(demo?btn('Switch view','profile()','soft'):me===0?btn('Invite member','inviteMember()','primary'):'')+'</div><p class="quiet spaced">'+(demo?(s.practice?'Practice circle · Saved in this browser only.':'Sample family · Switch members to try a handoff.'):'Only members of this circle can see the schedule and updates.')+'</p>'+s.people.map((_,i)=>'<div class="item">'+face(i,44)+'<div class="grow"><b>'+memberName(i)+(i===me?' (you)':'')+'</b><br><small>'+open.filter(t=>t.owner===i).length+' open tasks</small></div>'+(demo&&i!==me?btn('View as','switchTo('+i+')','soft'):'')+'</div>').join('')+btn(demo&&!s.practice?'Start your own circle':'Circle settings',demo&&!s.practice?'createCircle()':'profile()','full soft spaced')+'</section>'+familyReport(tasks)
- $('#main').innerHTML=(page?'<div class="page">'+html+'</div>':html)+'<footer>'+btn(demo?(s.practice?'Practice circle · Switch member':'Sample family · Switch member or start fresh'):'Circle settings','profile()','quiet')+'</footer>'
+ if(page===4){
+  const circleAction=demo&&!s.practice&&!offlinePreview
+   ?btn('Start your own circle','createCircle()','full soft spaced')
+   :btn('Circle settings','profile()','full soft spaced')
+  html='<h1 class="spaced">'+care+'’s care circle</h1><section><div class="row"><h2>Family members</h2>'+(demo?btn('Switch view','profile()','soft'):me===0&&!limited()?btn('Invite member','inviteMember()','primary'):'')+'</div><p class="quiet spaced">'+(demo?(s.practice?'Practice circle · Saved in this browser only.':'Sample family · Switch members to try a handoff.'):'Only members of this circle can see the schedule and updates.')+'</p>'+currentMembers().map(([i])=>'<div class="item">'+face(i,44)+'<div class="grow"><b>'+memberName(i)+(i===me?' (you)':'')+'</b><br><small>'+open.filter(t=>t.owner===i).length+' open tasks</small></div>'+(!demo&&me===0&&i>0?btn('Remove','manageAccess('+i+')','danger','Remove '+s.people[i]):'')+(demo&&i!==me?btn('View as','switchTo('+i+')','soft'):'')+'</div>').join('')+circleAction+(!demo&&me===0?btn('Cancel unused invitations','manageAccess()','full quiet'):'')+'</section>'+familyReport(tasks)
+ }
+ $('#main').innerHTML=trialBanner()+(page?'<div class="page">'+html+'</div>':html)+'<footer>'+btn(demo?(s.practice?'Practice circle · Switch member':'Sample family · Switch member or start fresh'):'Circle settings','profile()','quiet')+'</footer>'
 }
 function familyReport(tasks){let arr=tasks.filter(t=>t.date>=day()&&t.date<=day(6));return '<section><h2>Next 7 days</h2><p class="quiet spaced">'+arr.filter(t=>t.done).length+' completed · '+arr.filter(t=>!t.done&&t.owner<0).length+' need help</p>'+list(arr)+'</section>'}
 function shiftDate(n){selected=day(n,date(selected));render()}
 function modal(title,html,submit,action){
  $('#title').textContent=title;$('#error').textContent='';form.innerHTML=html+(submit?'<button class="primary full">'+submit+'</button>':'')
- form.onsubmit=async e=>{e.preventDefault();if(!action)return;let b=form.querySelector('button:last-child');b.disabled=true;try{let data=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,v.trim()]));if([...form.querySelectorAll('[required]')].some(f=>!f.value.trim()))throw Error('Please fill in all required fields.');await action(data)}catch(e){warn(e)}finally{b.disabled=false}}
+ form.onsubmit=async e=>{
+  e.preventDefault()
+  if(!action)return
+  const submitButton=form.lastElementChild||form.querySelector('button:last-child')
+  if(submitButton.disabled)return
+  submitButton.disabled=true
+  try{
+   const required=[...form.querySelectorAll('[required]')]
+   if(required.some(field=>!(field.type==='password'?field.value:field.value.trim())))throw Error('Please fill in all required fields.')
+   const data=Object.fromEntries([...new FormData(form)].map(([name,value])=>[name,['password','confirm'].includes(name)?value:value.trim()]))
+   await action(data)
+  }catch(error){warn(error)}finally{submitButton.disabled=false}
+ }
  if(!dlg.open)dlg.showModal();form.querySelector('input,textarea')?.focus()
 }
 const field=(l,k,v='',type='text',extra='required maxlength="50"')=>`<label>${l}<input name="${k}" type="${type}" value="${esc(v)}" ${extra}></label>`
@@ -219,66 +301,254 @@ function titleKey(e){
  }
 }
 function edit(i=-1,p=-1){
+ if(limited())return i<0?notify('Planning is paused.'):viewOnly(s.tasks[i])
  const t=s.tasks[i]||{date:page===2?selected:day(),owner:-1,cat:5,notes:s.posts[p]?.text||''}
- modal(i<0?'Add task':t.repeat?'Edit series':'Task details',(i<0?taskPicker():field('What needs doing?','title',t.title,'text','required maxlength="100" placeholder="e.g. Pick up groceries"'))+'<div class="line">'+field(t.repeat?'Starts on':'Date','date',t.date,'date','required min="1900-01-01" max="9999-12-31"')+field('Time (optional)','time',t.time,'time','')+'</div>'+choose('Repeat','repeat',repeats.map((r,j)=>[j,r]),t.repeat||0)+(t.repeat?'<p class="quiet">Changing the start date or frequency resets open dates and keeps completed history.</p>':'')+choose('Who can help?','owner',[[-1,'Open to anyone'],...s.people.map((v,j)=>[j,j===me?v+' (you)':v])],t.owner)+choose('Category','cat',cats.map((v,j)=>[j,j===5?'Other':v]),t.cat)+area('Notes (optional)',t.notes,false)+(t.repeat?btn('Stop repeating','stopSeries('+i+')','danger full'):i>=0?btn('Delete task','removeItem("tasks",'+i+')'.replaceAll('"',"'"),'danger full'):''),
- i<0?'Add task':'Save changes',d=>change(a=>{saveTask(a,i,d);if(page===1)filter=0;if(page===2)selected=d.date},i<0?'Task added':'Task updated'))
+ modal(i<0?'Add task':t.repeat?'Edit series':'Task details',(i<0?taskPicker():field('What needs doing?','title',t.title,'text','required maxlength="100" placeholder="e.g. Pick up groceries"'))+'<div class="line">'+field(t.repeat?'Starts on':'Date','date',t.date,'date','required min="1900-01-01" max="9999-12-31"')+field('Time (optional)','time',t.time,'time','')+'</div>'+choose('Repeat','repeat',repeats.map((r,j)=>[j,r]),t.repeat||0)+(t.repeat?'<p class="quiet">Changing the start date or frequency resets open dates and keeps completed history.</p>':'')+choose('Who can help?','owner',[[-1,'Open to anyone'],...currentMembers().map(([j,v])=>[j,j===me?v+' (you)':v])],t.owner)+choose('Category','cat',cats.map((v,j)=>[j,j===5?'Other':v]),t.cat)+area('Notes (optional)',t.notes,false)+(t.repeat?btn('Stop repeating','stopSeries('+i+')','danger full'):i>=0?btn('Delete task','removeItem("tasks",'+i+')'.replaceAll('"',"'"),'danger full'):''),
+ i<0?'Add task':'Save changes',d=>change(a=>{saveTask(a,i,d);if(page===1){filter=0;searchTerm='';due='all'};if(page===2)selected=d.date},i<0?'Task added':'Task updated'))
 }
 function removeItem(k,i){modal('Delete this '+(k==='tasks'?'task':'update')+'?','<p class="spaced">This removes it for the whole circle.</p>','Delete',()=>change(a=>a[k].splice(i,1),'Removed'))}
-function compose(i=-1){modal(i<0?'Share update':'Edit update',area('What would you like the family to know?',s.posts[i]?.text)+(i>=0?btn('Delete update',"removeItem('posts',"+i+")",'full danger'):''),i<0?'Share with circle':'Save changes',d=>change(a=>{if(i<0)a.posts.unshift({from:me,text:d.text,at:Date.now(),likes:[],replies:[]});else a.posts[i].text=d.text},'Update saved'))}
+function compose(i=-1){if(limited())return notify('Planning is paused.');modal(i<0?'Share update':'Edit update',area('What would you like the family to know?',s.posts[i]?.text)+(i>=0?btn('Delete update',"removeItem('posts',"+i+")",'full danger'):''),i<0?'Share with circle':'Save changes',d=>change(a=>{if(i<0)a.posts.unshift({from:me,text:d.text,at:Date.now(),likes:[],replies:[]});else a.posts[i].text=d.text},'Update saved'))}
 function reply(i){modal('Reply to '+s.people[s.posts[i].from],area('Your reply'),'Reply',d=>change(a=>a.posts[i].replies.push({from:me,text:d.text}),'Reply added'))}
 function switchTo(i){me=i;store.fbWho=i;go(0)}
 function profile(){
- if(demo)return modal('Sample family',s.people.map((_,i)=>btn(face(i)+memberName(i),'switchTo('+i+')','full soft')).join('')+btn('Exit sample','location.reload()','primary full spaced')+btn('Reset sample data','resetSample()','full quiet'))
- modal('Your circle','<p>Signed in as '+memberName(me)+'</p>'+(me===0?btn('Invite member','inviteMember()','primary full spaced'):'')+btn('Sign out','logout()','full soft spaced'))
+ if(demo)return modal(s.practice?'Practice circle':'Sample family',s.people.map((_,i)=>btn(face(i)+memberName(i),'switchTo('+i+')','full soft')).join('')+(s.practice?btn('Add a practice member','practiceMember()','primary full spaced'):btn('Create a practice circle','practiceCircle()','primary full spaced'))+btn('Exit sample','location.reload()','full soft')+btn('Reset sample data','resetSample()','full quiet'))
+ modal('Your circle','<p>Signed in as '+memberName(me)+'</p>'+(me===0&&!limited()?btn('Invite member','inviteMember()','primary full spaced'):'')+btn('Sign out','logout()','full soft spaced'))
 }
-function resetSample(){store.removeItem('fbSample');showSample()}
-function showSample(){demo=true;s=JSON.parse(store.fbSample||'null')||sample();switchTo(0)}
+function resetSample(){modal('Reset the sample family?','<p>This will clear sample changes on this device.</p>','Reset sample',()=>{store.removeItem('fbSample');store.removeItem('fbWho');showSample()})}
+function showSample(){if(store.temporary)syncStatus('Device storage unavailable. Changes will last only until you close this page.');demo=true;s=validSample();switchTo(s.people[Number(store.fbWho)]?Number(store.fbWho):0)}
 function createCircle(){if(demo)location.reload();else setup()}
+function practiceCircle(){
+ if(!demo)return
+ modal('Create a practice circle','<p>This replaces sample changes on this device. Use fictional names.</p>'+field('Your first name','name')+field('Who are you supporting?','care','Mom'),'Create practice circle',d=>{
+  const next={care:d.care,people:[d.name],tasks:[],posts:[],practice:true}
+  store.fbSample=JSON.stringify(next)
+  s=next
+  switchTo(0)
+ })
+}
+function practiceMember(){
+ if(!demo||!s.practice)return
+ modal('Add a practice member',field('First name','name'),'Add member',d=>change(a=>a.people.push(d.name),'Practice member added'))
+}
 async function logout(){
  store.removeItem(inviteKey)
  const {error}=await authClient.auth.signOut({scope:'local'})
  if(error)warn(error);else location.replace('/')
 }
 function landing(title,copy,actions){
- $('#main').innerHTML='<div class="hero">'+$('#land').innerHTML+'<div class="eyebrow">EVERYDAY · FAMILYBRIDGE</div><h1>'+title+'</h1><p style="max-width:360px">'+copy+'</p><div class="line" style="flex-wrap:wrap">'+actions+'</div></div>'
+ $('#main').innerHTML='<div class="hero welcome">'+$('#land').innerHTML+'<div class="eyebrow">EVERYDAY · FAMILYBRIDGE</div><h1>'+title+'</h1><p style="max-width:360px">'+copy+'</p><div class="line" style="flex-wrap:wrap">'+actions+'</div></div>'
 }
-function signin(){
+function emailAuth(register=false){
+ const email=field('Email address','email','','email','required maxlength="254" autocomplete="email"')
+ const password=field('Password','password','','password',
+  register?'required autocomplete="new-password"':'required autocomplete="current-password"')
+ const link=register?'':btn('Forgot password?','requestReset()','text')+btn('Email me a sign-in link','signinWithLink()','text')
+ modal(register?'Create an EveryDay account':'Log in to EveryDay',email+password+link,register?'Create account':'Log in',async credentials=>{
+  const {data,error}=register
+   ?await authClient.auth.signUp({...credentials,options:{emailRedirectTo:location.origin+'/'}})
+   :await authClient.auth.signInWithPassword(credentials)
+  if(error)throw error
+  dlg.close()
+  if(!data.session){
+   landing('Check your email','Open the confirmation link in this browser to finish registering.',btn('Back to log in','emailAuth()'))
+  }
+ })
+}
+async function continueWithGoogle(button){
+ button.disabled=true
+ try{
+  const {url,publishableKey}=FAMILYBRIDGE_AUTH
+  const response=await fetch(url+'/auth/v1/settings',{headers:{apikey:publishableKey},signal:AbortSignal.timeout(8000)})
+  if(!response.ok)throw Error('Could not check Google sign-in. Please try again.')
+  const settings=await response.json()
+  if(!settings.external?.google)throw Error('Google sign-in is unavailable. You can log in with email.')
+  const {error}=await authClient.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin+'/'}})
+  if(error)throw error
+ }catch(error){warn(error)}finally{button.disabled=false}
+}
+function signinWithLink(){
  modal('Sign in to EveryDay','<p>We’ll email you a link to sign in or create an account. Open it in this browser.</p>'+field('Email address','email','','email','required maxlength="254" autocomplete="email"'),'Email me a link',async d=>{
   const {error}=await authClient.auth.signInWithOtp({email:d.email,options:{emailRedirectTo:location.origin+'/'}})
   if(error)throw error
   dlg.close()
-  landing('Check your email','Open the sign-in link in this browser to continue.',btn('Try again','signin()'))
+  landing('Check your email','Open the sign-in link in this browser to continue.',btn('Try again','signinWithLink()')+btn('Back to log in','emailAuth()','soft'))
  })
 }
-function setup(){
- const code=store.getItem(inviteKey)
- modal(code?'Join care circle':'Create care circle',(code?'<p>Join only if you know the organizer. Members can see your name and contributions.</p>':'')+field('Your first name','name')+(code?'':field('Who are you supporting?','care','Mom')),code?'Join circle':'Create circle',async d=>{
-  const result=await api(code?'join':'create',{...d,code})
+function joinExistingCircle(){
+ const saved=store.getItem(inviteKey)
+ if(saved)return setup(saved)
+ modal('Join an existing circle','<p>Ask the organizer for an invitation link or code.</p>'+
+  field('Invitation link or code','invite','','text','required maxlength="2048" autocomplete="off" autocapitalize="none" spellcheck="false"'),
+  'Review invitation',({invite})=>{
+   const code=/^[a-f0-9]{64}$/i.test(invite)
+    ?invite
+    :/^https?:\/\/[^#]+#invite=([a-f0-9]{64})$/i.exec(invite)?.[1]
+   if(!code)throw Error('Enter a FamilyBridge invitation link or code.')
+   store.setItem(inviteKey,code.toLowerCase())
+   setup(code.toLowerCase())
+  })
+}
+let trial=null
+function limited(){return !demo&&trial?.days===0}
+function trialBanner(){
+ if(demo||!trial||me!==0&&trial.days)return ''
+ const {days,end,unavailable}=trial
+ const heading=unavailable?'Unable to verify Plus':!days?'Your free trial has ended':days===1?'Last day of Plus':days<=3?'Plus ends in '+days+' days':'Plus trial &middot; '+days+' days left'
+ const note=days?'Ends '+new Date(end).toLocaleString()+'. No automatic charge.':'You can view the circle and finish existing tasks. '+(me===0?'Upgrade to resume planning.':'Your organizer can upgrade to resume planning.')
+ return '<section role="status"><strong>'+heading+'</strong><p>'+esc(note)+'</p>'+(me===0?btn('View Plus plans','showPlus()','soft'):'')+'</section>'
+}
+let membership={plus:false,checkout:false}
+function showPlus(){
+ const prices='<p>One organizer pays for the entire care circle. Invited members can join and participate for free.</p>'
+ const buttons=(trial?trial.checkout:membership.checkout)?
+  btn('Monthly · $4.99 USD',"checkout('monthly',this)",'primary full spaced')+
+  btn('Yearly · $49.99 USD',"checkout('yearly',this)",'soft full spaced'):
+  '<p>Checkout is currently unavailable. You can still join with an invitation.</p>'
+ modal('FamilyBridge Plus',prices+'<p class="quiet">Test mode · No real payments</p>'+buttons+btn('Refresh membership','location.reload()','full quiet'))
+}
+async function checkout(interval,button){
+ button.disabled=true
+ try{
+  const {url}=await api('checkout',{interval})
+  if(!url?.startsWith('https://checkout.stripe.com/'))throw Error('Checkout unavailable.')
+  location.assign(url)
+ }catch(e){warn(e)}finally{button.disabled=false}
+}
+function setup(code,start=false){
+ if(!code&&!membership.plus&&!(start&&membership.eligible))return showPlus()
+ modal(code?'Confirm invitation':start?'Try Plus for 14 days':'Create care circle', (start?'<p>Create one circle. No card required and no automatic charge. After 14 days, upgrade to keep planning. You can still view your circle and finish tasks.</p>':'')+(code?'<p>Accept only if you know the organizer. Members can see your name and contributions.</p>':'')+field('Your first name','name')+(code?'':field('Who are you supporting?','care','Mom')),code?'Accept invitation':start?'Start trial and create circle':'Create circle',async d=>{
+  let result
+  try{result=await api(code?'join':start?'startTrial':'create',{...d,code})}catch(e){
+   if(e.status!==410)throw e
+   store.removeItem(inviteKey)
+   joinExistingCircle()
+   throw Error('That invitation expired or was used. Enter a new link.')
+  }
   store.removeItem(inviteKey)
   openCircle(result)
+  if(code)notify('You joined the family circle.')
  })
 }
-function openCircle(a){s=a.state;me=a.me;demo=false;go(0)}
+function openCircle(a){trial=a.trial??null;syncStatus();s=a.state;me=a.me;demo=false;go(0)}
 async function inviteMember(){try{let {code}=await api('invite');modal('Invite a family member','<p class="spaced">Share this single-use link privately with someone you trust. It expires in 24 hours and grants access to the entire circle.</p>'+field('Invitation','link',location.origin+'/#invite='+code,'text','readonly onclick="this.select()"'),'Copy link',async d=>{await navigator.clipboard.writeText(d.link);dlg.close();notify('Link copied')})}catch(e){warn(e)}}
 async function init(){
+ if(offlinePreview)return landing('Care, together.','Explore FamilyBridge with a sample family. Changes stay on this device.',btn('Try a sample family','showSample()','primary'))
  try{
+  const callbackError=/(?:[?#&])error(?:_code)?=/.test((location.search||'')+(location.hash||''))
+  let recovering=false,ready=false
+  authClient.auth.onAuthStateChange((event,next)=>{
+   if(event==='PASSWORD_RECOVERY'){
+    recovering=true
+    identity=next?.user.id
+    resetPassword()
+   }else if(ready&&event!=='INITIAL_SESSION'&&next?.user.id!==identity)location.replace('/')
+  })
   const {data:{session},error}=await authClient.auth.getSession()
   if(error)throw error
   history.replaceState(null,'','/')
   identity=session?.user.id
-  authClient.auth.onAuthStateChange((event,next)=>{
-   if(next?.user.id!==identity)location.replace('/')
-  })
+  ready=true
+  if(recovering)return
+  if(callbackError&&!identity)notify('Sign-in canceled or link expired. Try again.')
+
   const invite=store.getItem(inviteKey)
-  if(!identity)return landing(invite?'You’re invited':'Care, together.',invite?'Sign in to join your family’s care circle.':'Share tasks, plan visits and keep your family in the loop.',btn('Sign in with EveryDay','signin()')+btn('Try a sample family','showSample()','soft'))
+  if(!identity)return landing(invite?'You’re invited':'Care, together.',invite?'Sign in to join your family’s care circle.':'Share tasks, plan visits and keep your family in the loop.',
+   btn('Log in with email','emailAuth()','primary')+btn('Register with email','emailAuth(true)')+
+   btn('Continue with Google','continueWithGoogle(this)')+btn('Try a sample family','showSample()','soft'))
   const result=await api('read')
+  if(recovering)return
   if(result.state){
    openCircle(result)
    if(invite){store.removeItem(inviteKey);notify('This account already has a care circle.')}
   }else{
-   landing(invite?'Join your family':'Start a care circle','One care circle per EveryDay account.',btn(invite?'Accept invitation':'Create circle','setup()')+btn('Sign out','logout()','soft')+(invite?btn('Dismiss invitation',"store.removeItem(inviteKey);location.reload()",'soft'):''))
+   membership={plus:false,checkout:false}
+   if(!invite){
+    try{membership=await api('membership')}catch{membership.unavailable=true}
+   }
+   if(recovering)return
+   landing(invite?'You have an invitation':'Get started',invite?'Review your invitation to join your family.':membership.plus?'FamilyBridge Plus · Create one care circle or join with an invitation.':membership.eligible?'Join for free or start a 14-day Plus trial to create one circle. No card required.':'Join a care circle for free with an invitation. Only Plus organizers can create a circle.',
+    (membership.eligible&&!invite?btn('Start 14-day free trial','setup(null,true)','primary'):'')+(invite?'':membership.plus?btn('Create a circle','setup()','primary'):btn('Explore Plus','showPlus()','soft'))+
+    btn(invite?'Review invitation':'Join an existing circle','joinExistingCircle()',invite?'primary':'soft')+
+    btn('Sign out','logout()','soft')+(invite?btn('Dismiss invitation',"store.removeItem(inviteKey);location.reload()",'soft'):''))
   }
-  setInterval(()=>{if(s&&!busy&&!dlg.open&&!document.hidden){sync();if(seen!==day()){seen=day();render()}}},15000)
+  startPolling()
  }catch(e){landing('Unable to connect',esc(e.message),btn('Retry','location.reload()')+btn('Sign out','logout()','soft'))}
 }
+function currentMembers(){
+ return s.people.map((label,i)=>[i,label]).filter(([i])=>!s.retired?.includes(i))
+}
+function manageAccess(slot=null){
+ const removing=slot!==null
+ modal(removing?'Remove '+s.people[slot]+'?':'Cancel outstanding invitations?',
+  '<p>'+(removing?'This person will lose access to this circle. Open tasks assigned to them will need a volunteer. Past updates and completed work stay in the history. All unused invitations will expire.':'Anyone who hasn’t joined will need a new invitation. Current members keep access.')+'</p>',
+  removing?'Remove member':'Cancel invitations',async()=>{
+    const a=await api(removing?'remove':'revoke',{slot,version:s.version})
+    openCircle(a)
+    go(4)
+    notify(removing?'Member removed. Open assignments released.':'Unused invitations canceled.')
+  })
+}
+function requestReset(){
+ modal('Reset your password','<p>We’ll send instructions for your EveryDay account. Open the link in this browser.</p>'+field('Email address','email','','email','required maxlength="254" autocomplete="email"'),'Send reset link',async({email})=>{
+  const {error}=await authClient.auth.resetPasswordForEmail(email,{redirectTo:location.origin+'/'})
+  if(error)throw error
+  dlg.close()
+  landing('Check your email','If your account supports email recovery, open the reset link here in this browser.',btn('Back to log in','emailAuth()'))
+ })
+}
+function resetPassword(){
+ landing('Choose a new password','This password is shared across your EveryDay apps.',btn('Set password','resetPassword()')+btn('Sign out','logout()','soft'))
+ modal('New EveryDay password',field('New password','password','','password','required minlength="8" autocomplete="new-password"')+field('Repeat password','confirm','','password','required minlength="8" autocomplete="new-password"'),'Save password',async d=>{
+  if(d.password!==d.confirm)throw Error('The passwords do not match.')
+  const {error}=await authClient.auth.updateUser({password:d.password})
+  if(error)throw error
+  dlg.close()
+  location.replace('/')
+ })
+}
+let searchTerm='',due='all'
+function matchTasks(rows){
+ const q=searchTerm.trim().toLowerCase()
+ return rows.filter(t=>(due==='all'||(due==='late'?t.date<day()&&!t.done:due==='today'?t.date===day():t.date>=day()&&t.date<=day(6)))&&
+  [t.title,t.notes,t.owner<0?'unassigned':s.people[t.owner],cats[t.cat]].some(value=>String(value||'').toLowerCase().includes(q)))
+}
+function taskResults(rows){
+ const result=matchTasks(rows)
+ return '<small aria-live="polite">'+result.length+' '+(result.length===1?'task':'tasks')+'</small>'+list(result,'No tasks match these filters.')
+}
+function searchTasks(value){
+ searchTerm=value
+ const rows=project(s.tasks,1,selected,day()).sort(sortTasks).filter(inTab)
+ $('#results').innerHTML=taskResults(rows)
+}
+const sortTasks=(a,b)=>(a.date+(a.time||'24')).localeCompare(b.date+(b.time||'24'))
+const inTab=t=>[!t.done,!t.done&&t.owner===me,!t.done&&t.owner<0,t.done][filter]
+function filters(rows){
+ return '<div class="tools"><input type="search" placeholder="Search tasks, notes or people" aria-label="Search tasks" value="'+esc(searchTerm)+'" oninput="searchTasks(this.value)"><select aria-label="Due date" onchange="due=this.value;searchTasks(searchTerm)">'+
+ [['all','All dates'],['late','Overdue'],['today','Today'],['week','Next 7 days']].map(([id,label])=>'<option value="'+id+'" '+(id===due?'selected':'')+'>'+label+'</option>').join('')+'</select></div><div id="results">'+taskResults(rows)+'</div>'
+}
+function dueNow(range){
+ go(1)
+ due=range
+ render()
+}
+function overview(tasks){
+ const today=tasks.filter(t=>t.date===day())
+ const late=tasks.filter(t=>!t.done&&t.date<day()).length
+ const done=today.filter(t=>t.done).length
+ return '<section class="overview" aria-label="Today’s progress"><div><b>'+done+' of '+today.length+' done today</b><progress aria-label="Today’s completed tasks" value="'+done+'" max="'+(today.length||1)+'"></progress></div>'+
+ btn('Today','dueNow(\'today\')','soft')+(late?btn(late+' overdue','dueNow(\'late\')','danger'):'')+btn('Needs help · '+tasks.filter(t=>t.owner<0&&!t.done).length,'go(1,2)','soft')+'</section>'
+}
+function syncStatus(message=''){
+ const status=$('#syncStatus')
+ if(status){status.hidden=!message;status.textContent=message}
+}
+function validSample(){
+ try{
+  const data=JSON.parse(store.fbSample||'null')
+  if(data?.people?.length&&Array.isArray(data.tasks)&&Array.isArray(data.posts))return data
+ }catch{}
+ return sample()
+}
+
 init()
