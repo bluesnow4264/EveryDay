@@ -19,6 +19,8 @@ test('sign-in, sample navigation, reusable titles and recurrence',async()=>{
  const pageHtml=readFileSync(new URL('../public/terms.html',import.meta.url),'utf8')
  assert.equal(run('termsBody'),pageHtml.split('<article>')[1].split('</article>')[0])
  assert.match(run('termsPanel'),/gross negligence/)
+ assert.match(elements['#main'].innerHTML,/What could you do together/)
+ assert.equal(run("templates.slice(1).filter(([label,,tasks])=>examples().includes(label)&&tasks.length===3).length"),9)
  run('showSample()')
  for(let page=0;page<5;page++)run('go('+page+')')
  assert.equal(run("taskTitles('grocer')[0]"),'Pick up groceries')
@@ -40,7 +42,7 @@ test('Android preview opens the sample family without an auth client', async () 
  assert.match(elements['#main'].innerHTML, /Try a sample family/)
  assert.doesNotMatch(elements['#main'].innerHTML, /Continue with Google|Register with email|Log in with email/)
  vm.runInContext('showSample(); go(4)', context)
- assert.match(elements['#main'].innerHTML, /Family members/)
+ assert.match(elements['#main'].innerHTML, /Members/)
  assert.doesNotMatch(elements['#main'].innerHTML, /Start your own circle/)
  elements.dialog.showModal=()=>{}
  elements.form.querySelector=()=>null
@@ -247,7 +249,7 @@ test('an invite is retained through sign-in and only redeemed after confirmation
  await elements.form.onsubmit({preventDefault() {}})
  assert.deepEqual(requests.at(-1), {op: 'join', code, name: 'Sam'})
  assert.equal(entries.has('familybridge-invite'), false)
- assert.equal(elements['#toast'].textContent, 'You joined the family circle.')
+ assert.equal(elements['#toast'].textContent, 'You joined the circle.')
 
  await run('init()')
  assert.match(elements['#main'].innerHTML, /Join an existing circle/)

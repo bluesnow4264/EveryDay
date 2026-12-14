@@ -1,6 +1,34 @@
-function teamwork(state,me,{i,date,action,text,to}){
+function assignmentStatus(item,old,me){
+ const prior=old?.owner??-1
+ if(item.owner!==prior&&!item.done&&me!==0&&!(prior===-1&&item.owner===me)&&!(prior===me&&item.owner===-1))
+  throw Error('Only the organizer can assign another member.')
+ const pending=item.owner===prior?old?.pending:!item.done&&item.owner>0&&item.owner!==me
+ if(pending&&item.done)throw Error('Confirm the assignment before completing it.')
+ if(old?.pending&&item.done)throw Error('Resolve the assignment before completing it.')
+ if(pending)item.pending=true
+ else delete item.pending
+}
+function respondAssignment(state,me,{i,date,action,series}){
+ const task=state.tasks[i]
+ const item=series||!task.repeat?task:task.instances?.[date]??task
+ if(!item||item.done||item.owner<0||(!series&&task.instances?.[date]===null))throw Error('Assignment unavailable.')
+ if(item.pending&&task.repeat&&item===task&&!series)throw Error('Respond to the series first.')
+ if(action==='confirm'||action==='deny'){
+  if(!item.pending||item.owner!==me)throw Error('Only the invited member can respond.')
+ }else if(action!=='release'||(me!==0&&(item.pending||item.owner!==me)))throw Error('Only the organizer or confirmed member can release this task.')
+ const target=task.repeat&&!series?((task.instances??={})[date]??={owner:item.owner,done:false}):task
+ const label=action==='confirm'?'confirmed':action==='deny'?'declined and reopened':item.pending?'withdrew the invitation for':'released and reopened'
+ if(action!=='confirm')target.owner=-1
+ delete target.pending
+ for(const [d,h] of Object.entries(task.threads||{})){
+  if(series?task.instances?.[d]===undefined:d===date)delete h.request
+ }
+ recordEvent(state,me,label+(series?' the series for':''),task.title,date)
+}
+function teamwork(state,me,{i,date,action,text,to,series}){
  const task=state.tasks[i]
  if(!Number.isInteger(i)||!task||date!==task.date&&!task.repeat)throw Error('Choose a valid task.')
+ if(['confirm','deny','release'].includes(action))return respondAssignment(state,me,{i,date,action,series})
  const override=task.instances?.[date]
  if(override===null)throw Error('This date was skipped.')
  const owner=override?.owner??task.owner,done=override?.done??task.done
@@ -12,6 +40,7 @@ function teamwork(state,me,{i,date,action,text,to}){
   label='commented on'
  }else{
   if(done)throw Error('This task is already complete.')
+  if((override||task).pending)throw Error('Confirm the assignment first.')
   const pending=thread.request
   if(action==='request'){
    if(owner!==me||!Number.isInteger(to)||to===me||!state.people[to]||state.retired?.includes(to))throw Error('Choose another current member.')
@@ -83,7 +112,7 @@ function tasks(input,count,before,me){
     }
     return out
   }
-  return input.map(t=>{
+  return input.map((t,index)=>{
     let out=fields(t,t.date)
     if(t.sourceThread){
       const old=previous.get(t.sourceThread)
@@ -105,6 +134,18 @@ function tasks(input,count,before,me){
     if(t.instances){
       out.instances={}
       for(const [date,v] of Object.entries(t.instances))out.instances[validDate(date)]=v===null?null:fields(v,date)
+    }
+    const old=t.threadId?before.find(v=>v.threadId===t.threadId):
+      before.length>input.length?before.find(v=>!v.threadId&&v.title===t.title&&v.date===t.date&&v.owner===t.owner):before[index]
+    try{
+      assignmentStatus(out,old,me)
+      for(const [d,v] of Object.entries(out.instances||{}))if(v){
+        assignmentStatus(v,old?.instances?.[d]||old||out,me)
+      }
+    }catch(e){check(false,e.message,403)}
+    if(out.pending||Object.values(out.instances||{}).some(v=>v?.pending)){
+      out.threadId??=randomUUID()
+      out.threads??={}
     }
     return out
   })
@@ -147,7 +188,7 @@ export async function execute(db,uid,data,billing,play){
   if(data.op==='agenda'){
     const rows=(await db.query("select c.id,c.state->>'care' as care,m.slot,c.state->'tasks' as tasks from familybridge.circles c join familybridge.members m on m.circle_id=c.id where m.user_id=$1",[uid])).rows
     return {circles:rows.map(r=>({...r,tasks:r.tasks.map(t=>{
-      const summary=({title,date,time,owner,repeat,done})=>({title,date,time,owner,repeat,done})
+      const summary=({title,date,time,owner,repeat,done,pending})=>({title,date,time,owner,repeat,done,pending})
       return {...summary(t),instances:Object.fromEntries(Object.entries(t.instances||{}).map(([d,v])=>[d,v&&summary(v)]))}
     })}))}
   }
@@ -214,18 +255,24 @@ export async function execute(db,uid,data,billing,play){
     }else
     check(await playAccess()||await stripeActive(),'FamilyBridge Plus is required to create a circle. Joining is free.',403)
 
+    check(existing.filter(c=>c.slot===0).length<(starting?1:3),'You can organize up to three circles with Plus.',409)
     const state={people:[string(data.name)],care:string(data.care),tasks:[],posts:[]}
+    if(data.category!==undefined)state.category=string(data.category,30)
     await query('select familybridge.create_circle($1)',[JSON.stringify(state)])
   }
   if(data.op==='join'){
     check(typeof data.code==='string'&&/^[a-f0-9]{64}$/.test(data.code))
     await query("select set_config('familybridge.invite',$1,true)",[digest(data.code)])
-    await query('select familybridge.join_circle($1)',[string(data.name)])
+    try{await query('select familybridge.join_circle($1)',[string(data.name)])}
+    catch(e){
+      check(e.code!=='FB015','This circle has 15 members. Ask the organizer to free a place and send a new invitation.',409)
+      throw e
+    }
   }
   const circles=adding?await directory():existing
   const target=adding?circles.find(c=>!existing.some(v=>v.id===c.id)):data.circle?circles.find(c=>c.id===data.circle):circles[0]
   if(!target&&data.op==='read')return {state:null}
-  check(target,'Join a care circle first.',403)
+  check(target,'Join a circle first.',403)
   if(!adding&&circles.length>1&&!data.circle)check(data.op==='read'&&!data.version,'Select a circle before continuing.',409)
   await query("select set_config('familybridge.circle',$1,true)",[target.id])
   const knownVersion=data.op==='read'&&Number.isInteger(data.version)&&data.version>=1&&data.version<=2147483647
@@ -237,7 +284,7 @@ export async function execute(db,uid,data,billing,play){
     where m.user_id = $1 and c.id=$3
   `,[uid,knownVersion,target.id])
   if(!row && data.op==='read')return {state:null}
-  check(row,'Join a care circle first.',403)
+  check(row,'Join a circle first.',403)
   const {id,state,revision,slot:me}=row
   if(starting)await query('insert into familybridge.trials(user_id,circle_id) values($1,$2)',[uid,id])
   // A direct purchase has no free period. Reuse the circle-level renewal check.
@@ -275,9 +322,9 @@ export async function execute(db,uid,data,billing,play){
       state.retired=[...(state.retired||[]),slot]
       for(const task of state.tasks){
         for(const th of Object.values(task.threads||{}))if([th.request?.from,th.request?.to].includes(slot))delete th.request
-        if(!task.done&&task.owner===slot)task.owner=-1
+        if(!task.done&&task.owner===slot){task.owner=-1;delete task.pending}
         for(const date of Object.values(task.instances||{})){
-          if(date&&!date.done&&date.owner===slot)date.owner=-1
+          if(date&&!date.done&&date.owner===slot){date.owner=-1;delete date.pending}
         }
       }
     }
@@ -293,6 +340,7 @@ export async function execute(db,uid,data,billing,play){
   }
   if(data.op==='invite'){
     check(me===0,'Only the organizer can invite members.',403)
+    check(state.people.length-(state.retired?.length||0)<15,'This circle already has 15 members.',409)
     const code=randomBytes(32).toString('hex')
     await query('insert into familybridge.invites(digest,circle_id) values($1,$2)',[digest(code),id])
     return {code}
@@ -309,6 +357,7 @@ export async function execute(db,uid,data,billing,play){
   if(data.op==='save'){
     check(data.version===revision,'Your circle changed. Please retry your edit.',409)
     check(data.state && same(state.people,data.state.people) && state.care===data.state.care)
+    if(locked)check(data.state.tasks?.length===state.tasks.length,message,403)
     const next=tasks(data.state.tasks,state.people.length,state.tasks,me)
     if(locked)check(same(data.state.posts,state.posts)&&completionOnly(state.tasks,next,me),message,403)
     for(let i=0;i<Math.max(state.tasks.length,next.length);i++){
@@ -325,7 +374,7 @@ export async function execute(db,uid,data,billing,play){
         else if(a?.done&&!b.done)label='reopened'
         else if(b.owner!==(a?.owner??prior.owner))label='reassigned'
       }
-      recordEvent(state,me,label,item.title,date)
+      recordEvent(state,me,(item.instances?.[date]||item).pending?'requested confirmation for':label,item.title,date)
     }
     for(const task of next)for(const [d,thread] of Object.entries(task.threads||{})){
       const v=task.instances?.[d]

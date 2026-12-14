@@ -27,7 +27,7 @@ function makeAlerts(circles,p,now=Date.now()){
   const start=day(-1,new Date(now))
   const tasks=[...project(c.tasks,1,start,start),...project(c.tasks,1,day(6,new Date(now)),day(6,new Date(now)))]
   for(const t of tasks){
-   if(!t.time||t.done)continue
+   if(!t.time||t.done||t.pending)continue
    const dueAt=new Date(t.date+'T'+t.time).getTime()
    const mine=t.owner===c.slot
    for(const delta of mine?[-p.lead,p.late]:c.slot===0?[p.organizer]:[]){
@@ -56,7 +56,7 @@ async function refreshAlerts(){
   const next=()=>{
    const row=alerts.shift()
    if(row)reminderTimer=setTimeout(()=>{
-    if(Notification.permission==='granted')new Notification('FamilyBridge',{body:row[1]+'. Open your schedule to check.'})
+    if(Notification.permission==='granted')new Notification('EveryDay Circles',{body:row[1]+'. Open your schedule to check.'})
     next()
    },Math.max(0,row[0]-Date.now()))
   }
@@ -66,10 +66,10 @@ async function refreshAlerts(){
 let accountPaid=null,hiddenPromo=false
 function houseAd(){
  if(page!==0||hiddenPromo||(!demo&&accountPaid!==false))return ''
- return '<section style="background:#eef5ff"><div class="row"><small>Advertisement &middot; EveryDay</small>'+btn('Dismiss','hiddenPromo=true;render()','quiet')+'</div><h3>Organizing care for another loved one?</h3><p>With FamilyBridge Plus, one organizer covers a whole circle. Invited members join free.</p>'+btn('Learn more','aboutPlus()','soft')+'</section>'
+ return '<section style="background:#eef5ff"><div class="row"><small>Advertisement &middot; EveryDay</small>'+btn('Dismiss','hiddenPromo=true;render()','quiet')+'</div><h3>Ready to organize your own group?</h3><p>With FamilyBridge Plus, one organizer can create up to three circles of 15 people each. Invited members join free.</p>'+btn('Learn more','aboutPlus()','soft')+'</section>'
 }
 function aboutPlus(){
- modal('FamilyBridge Plus','<p>Organize one circle, share a calendar and coordinate handoffs. Only the paying organizer has an ad-free account. Joining a circle stays free.</p>'+(demo?'':me===0?btn('View plans','showPlus()','primary'):btn('My circles','circlesMenu()','soft')))
+ modal('FamilyBridge Plus','<p>Organize up to three circles of 15 people each, share a calendar and coordinate handoffs. Only the paying organizer has an ad-free account. Joining a circle stays free.</p>'+(demo?'':me===0?btn('View plans','showPlus()','primary'):btn('My circles','circlesMenu()','soft')))
 }
 async function updatePromo(){
  const origin=activeCircle
@@ -77,9 +77,37 @@ async function updatePromo(){
  if(me!==0&&!directory.some(c=>c.slot===0)){accountPaid=false;return}
  try{const status=await api('membership');if(origin===activeCircle&&!status.unavailable){accountPaid=status.plus;render()}}catch{}
 }
-function teamwork(state,me,{i,date,action,text,to}){
+function assignmentStatus(item,old,me){
+ const prior=old?.owner??-1
+ if(item.owner!==prior&&!item.done&&me!==0&&!(prior===-1&&item.owner===me)&&!(prior===me&&item.owner===-1))
+  throw Error('Only the organizer can assign another member.')
+ const pending=item.owner===prior?old?.pending:!item.done&&item.owner>0&&item.owner!==me
+ if(pending&&item.done)throw Error('Confirm the assignment before completing it.')
+ if(old?.pending&&item.done)throw Error('Resolve the assignment before completing it.')
+ if(pending)item.pending=true
+ else delete item.pending
+}
+function respondAssignment(state,me,{i,date,action,series}){
+ const task=state.tasks[i]
+ const item=series||!task.repeat?task:task.instances?.[date]??task
+ if(!item||item.done||item.owner<0||(!series&&task.instances?.[date]===null))throw Error('Assignment unavailable.')
+ if(item.pending&&task.repeat&&item===task&&!series)throw Error('Respond to the series first.')
+ if(action==='confirm'||action==='deny'){
+  if(!item.pending||item.owner!==me)throw Error('Only the invited member can respond.')
+ }else if(action!=='release'||(me!==0&&(item.pending||item.owner!==me)))throw Error('Only the organizer or confirmed member can release this task.')
+ const target=task.repeat&&!series?((task.instances??={})[date]??={owner:item.owner,done:false}):task
+ const label=action==='confirm'?'confirmed':action==='deny'?'declined and reopened':item.pending?'withdrew the invitation for':'released and reopened'
+ if(action!=='confirm')target.owner=-1
+ delete target.pending
+ for(const [d,h] of Object.entries(task.threads||{})){
+  if(series?task.instances?.[d]===undefined:d===date)delete h.request
+ }
+ recordEvent(state,me,label+(series?' the series for':''),task.title,date)
+}
+function teamwork(state,me,{i,date,action,text,to,series}){
  const task=state.tasks[i]
  if(!Number.isInteger(i)||!task||date!==task.date&&!task.repeat)throw Error('Choose a valid task.')
+ if(['confirm','deny','release'].includes(action))return respondAssignment(state,me,{i,date,action,series})
  const override=task.instances?.[date]
  if(override===null)throw Error('This date was skipped.')
  const owner=override?.owner??task.owner,done=override?.done??task.done
@@ -91,6 +119,7 @@ function teamwork(state,me,{i,date,action,text,to}){
   label='commented on'
  }else{
   if(done)throw Error('This task is already complete.')
+  if((override||task).pending)throw Error('Confirm the assignment first.')
   const pending=thread.request
   if(action==='request'){
    if(owner!==me||!Number.isInteger(to)||to===me||!state.people[to]||state.retired?.includes(to))throw Error('Choose another current member.')
@@ -126,13 +155,13 @@ function draftDeletion(){
  if(androidPlay)return FamilyPlay.deletion()
  location.href='mailto:boxu00@gmail.com?subject=Delete%20FamilyBridge%20account'
 }
-const termsBody="<p>Effective December 13, 2026</p>\n<p>These terms govern your use of the FamilyBridge website and app operated by EveryDayMax. By using FamilyBridge you agree to these terms. If you disagree, please do not use the service.</p>\n<h2>Care and emergencies</h2>\n<p><strong>If someone may be in danger, call local emergency services immediately.</strong> Nobody at EveryDayMax monitors your circle for emergencies. FamilyBridge is a coordination tool, not a medical device. It does not provide medical advice, diagnosis, treatment or professional care. Consult a qualified healthcare professional about health decisions.</p>\n<p>Reminders, invitations and updates can be late, missing or wrong. A checkmark does not prove a task was performed. Confirm important responsibilities directly with the person involved. Keep a separate schedule and a backup plan for time-sensitive care, especially medication and appointments.</p>\n<h2>Accounts and privacy</h2>\n<p>Protect your shared EveryDay login and report unauthorized access promptly. Only invite people you trust. Anyone with a valid invitation link may redeem it. All members, including new members, can see circle history. Others may keep copies after you leave or remove them. Read the Privacy Policy under Privacy, safety and billing before sharing.</p>\n<p>Get permission before sharing information about another person. Use nicknames and omit sensitive identifiers, medical records and payment details. You retain your rights to your content and allow EveryDayMax to store, process and display it to provide the service. Do not misuse access, impersonate others, post unlawful content or interfere with the service.</p>\n<h2>Trials and subscriptions</h2>\n<p>Invited members join free. An eligible organizer can start a 14-day trial when creating a circle. No card is required and the trial ends without a charge. Without Plus, you can still view the circle and finish existing tasks after the trial, but new planning is restricted.</p>\n<p>One Plus subscription covers one circle. The organizer pays. Web plans through Stripe cost US$4.99 per month or US$49.99 per year, plus applicable taxes. For supported Android purchases, Google Play displays local prices. Check the amount and interval before confirming. Payment starts immediately, even during a trial, and renews automatically each month or year until canceled.</p>\n<p>Cancel before renewal through Manage billing in your circle settings for web purchases or through Google Play Subscriptions for Play purchases. Access continues through the paid period. Uninstalling the app or requesting account deletion does not cancel billing. Cancellation does not automatically refund payments. For refunds contact us for web purchases or use Google Play for Play purchases. Applicable consumer rights remain in effect.</p>\n<h2>Service availability and liability</h2>\n<p>Availability depends on devices, networks and third-party services. We cannot guarantee uninterrupted access, accurate member entries, delivery of notifications or preservation of data. Keep your own copies of important information.</p>\n<p>To the extent permitted by law, the service is provided as is and as available, without implied warranties of merchantability or fitness for a particular purpose. To that same extent, EveryDayMax excludes liability for indirect or consequential losses arising from outages, missed alerts, lost data or reliance on member content. These limits do not apply to gross negligence, intentional misconduct or any liability or rights that the law does not allow us to exclude or limit.</p>\n<h2>Ending use and changes</h2>\n<p>You may stop using FamilyBridge at any time. Contact us for account deletion. We may restrict access for abuse, security threats or violations of these terms. We will post updated terms with a new effective date and provide notice of material changes as required by law.</p>\n<p>Questions, privacy requests or billing help? Email EveryDayMax at <strong>boxu00@gmail.com</strong>. Do not include private care details.</p>"
+const termsBody="<p>Effective December 13, 2026</p>\n<p>These terms govern your use of the FamilyBridge website and app operated by EveryDayMax. By using FamilyBridge you agree to these terms. If you disagree, please do not use the service.</p>\n<h2>Care and emergencies</h2>\n<p><strong>If someone may be in danger, call local emergency services immediately.</strong> Nobody at EveryDayMax monitors your circle for emergencies. FamilyBridge is a coordination tool, not a medical device. It does not provide medical advice, diagnosis, treatment or professional care. Consult a qualified healthcare professional about health decisions.</p>\n<p>Reminders, invitations and updates can be late, missing or wrong. A checkmark does not prove a task was performed. Confirm important responsibilities directly with the person involved. Keep a separate schedule and a backup plan for time-sensitive care, especially medication and appointments.</p>\n<h2>Accounts and privacy</h2>\n<p>Protect your shared EveryDay login and report unauthorized access promptly. Only invite people you trust. Anyone with a valid invitation link may redeem it. All members, including new members, can see circle history. Others may keep copies after you leave or remove them. Read the Privacy Policy under Privacy, safety and billing before sharing.</p>\n<p>Get permission before sharing information about another person. Use nicknames and omit sensitive identifiers, medical records and payment details. You retain your rights to your content and allow EveryDayMax to store, process and display it to provide the service. Do not misuse access, impersonate others, post unlawful content or interfere with the service.</p>\n<h2>Trials and subscriptions</h2>\n<p>Invited members join free. An eligible organizer can start a 14-day trial when creating a circle. No card is required and the trial ends without a charge. Without Plus, you can still view the circle and finish existing tasks after the trial, but new planning is restricted.</p>\n<p>One Plus subscription covers up to three circles. A free trial covers one circle. Each circle includes up to 15 members, counting the organizer. Pending invitations do not reserve places. The organizer pays. Web plans through Stripe cost US$4.99 per month or US$49.99 per year, plus applicable taxes. For supported Android purchases, Google Play displays local prices. Check the amount and interval before confirming. Payment starts immediately, even during a trial, and renews automatically each month or year until canceled.</p>\n<p>Cancel before renewal through Manage billing in your circle settings for web purchases or through Google Play Subscriptions for Play purchases. Access continues through the paid period. Uninstalling the app or requesting account deletion does not cancel billing. Cancellation does not automatically refund payments. For refunds contact us for web purchases or use Google Play for Play purchases. Applicable consumer rights remain in effect.</p>\n<h2>Service availability and liability</h2>\n<p>Availability depends on devices, networks and third-party services. We cannot guarantee uninterrupted access, accurate member entries, delivery of notifications or preservation of data. Keep your own copies of important information.</p>\n<p>To the extent permitted by law, the service is provided as is and as available, without implied warranties of merchantability or fitness for a particular purpose. To that same extent, EveryDayMax excludes liability for indirect or consequential losses arising from outages, missed alerts, lost data or reliance on member content. These limits do not apply to gross negligence, intentional misconduct or any liability or rights that the law does not allow us to exclude or limit.</p>\n<h2>Ending use and changes</h2>\n<p>You may stop using FamilyBridge at any time. Contact us for account deletion. We may restrict access for abuse, security threats or violations of these terms. We will post updated terms with a new effective date and provide notice of material changes as required by law.</p>\n<p>Questions, privacy requests or billing help? Email EveryDayMax at <strong>boxu00@gmail.com</strong>. Do not include private care details.</p>"
 const careWarning='<p><strong>Reminders can fail.</strong> Confirm critical tasks directly. For emergencies, call local emergency services.</p>'
 const termsPanel='<details style="margin:12px 0;text-align:left"><summary style="cursor:pointer;font-weight:700;color:#09665c">Terms of Use and liability limits</summary>'+termsBody+'</details>'
 const termsLink=()=>btn('Terms of Use','showTerms()','quiet')
 function showTerms(){modal('Terms of Use',termsBody)}
 function safetyNotice(){
- modal('Privacy, safety and billing',termsPanel+btn('Privacy policy','privacyDetails()','soft')+btn('Request account deletion','deleteInfo()','soft')+'<p>FamilyBridge helps families coordinate care. It is not a medical device and does not diagnose, treat, cure or prevent disease. Ask a qualified healthcare professional for medical advice. Reminders can fail or arrive late. Never rely on this app for emergencies. Call local emergency services if someone is in danger.</p>'+sharingNotice+'<p>EveryDay uses Supabase for sign-in and circle storage. FamilyBridge stores membership and billing references to check Plus access. Circle members can copy information. Removing a member cannot erase copies or their previous contributions.</p><p>One organizer pays for one circle. Joining is free. The optional 14-day trial ends without a charge. Buying Plus starts paid service immediately. Cancel through the original billing provider to stop renewal. Cancellation does not automatically issue a refund. Applicable consumer rights remain in effect.</p>')
+ modal('Privacy, safety and billing',termsPanel+btn('Privacy policy','privacyDetails()','soft')+btn('Request account deletion','deleteInfo()','soft')+'<p>EveryDay Circles helps groups coordinate shared tasks. It is not a medical device and does not diagnose, treat, cure or prevent disease. Ask a qualified healthcare professional for medical advice. Reminders can fail or arrive late. Never rely on this app for emergencies. Call local emergency services if someone is in danger.</p>'+sharingNotice+'<p>EveryDay uses Supabase for sign-in and circle storage. FamilyBridge stores membership and billing references to check Plus access. Circle members can copy information. Removing a member cannot erase copies or their previous contributions.</p><p>One organizer pays for up to three circles of 15 people each. Joining is free. The optional 14-day trial ends without a charge. Buying Plus starts paid service immediately. Cancel through the original billing provider to stop renewal. Cancellation does not automatically issue a refund. Applicable consumer rights remain in effect.</p>')
 }
 const infoLink=()=>termsLink()+btn('Privacy, safety and billing','safetyNotice()','quiet')
 async function verifyPlay(token){
@@ -168,9 +197,22 @@ function circleTools(){
  btn('Activity','activityLog()','quiet')+btn('Reminders','reminderSettings()','quiet')+
  (directory.length>1&&(!demo||offlinePreview)?btn('All circles calendar','agendaView(0)','soft'):'')+'</div></section>'
 }
+async function organizeCircle(){
+ try{
+  membership=await api('membership')
+  if(membership.unavailable)throw Error('Unable to verify your plan. Please try again.')
+  if(membership.plus)return setup()
+  if(membership.eligible)return setup(null,true)
+  if(!directory.some(c=>c.slot===0))return notify('Select a circle you organize to upgrade.')
+  showPlus()
+ }catch(e){warn(e)}
+}
 function circlesMenu(){
+ const count=directory.filter(c=>c.slot===0).length
  modal('My circles',directory.map((v,i)=>btn(esc(v.care)+(v.slot===0?' &middot; Organizer':'')+(activeCircle===v.id?' &middot; Current':''),'selectCircle('+i+')','full soft spaced')).join('')+
- (demo?'<p>These two sample circles stay on this device.</p>':btn('Join another circle','joinExistingCircle()','primary full spaced')))
+ (demo?'<p>These two sample circles stay on this device.</p>':btn('Join another circle','joinExistingCircle()','primary full spaced')+
+ '<p>You organize '+count+' of 3 circles allowed with Plus. Each holds 15 people including you. The free trial covers one circle.</p>'+
+ (count<3?btn('Start another circle','organizeCircle()','soft full'):'')))
 }
 async function selectCircle(index){
  if(demo&&offlinePreview){sampleSlot=index;showSample();return}
@@ -188,7 +230,7 @@ async function agendaView(offset=0){
   const start=day(offset),last=day(offset+6)
   const rows=circles.flatMap(c=>project(c.tasks,1,start,start).filter(t=>t.date>=start&&t.date<=last).map(t=>({...t,care:c.care,mine:t.owner===c.slot}))).sort(sortTasks)
   modal('All circles calendar','<p>Only you see this combined schedule.</p><div class="row">'+btn('Previous','agendaView('+(offset-7)+')','soft')+'<b>'+fmt(start)+' &ndash; '+fmt(last)+'</b>'+btn('Next','agendaView('+(offset+7)+')','soft')+'</div>'+
-   (rows.map(t=>'<div class="item"><div><small>'+fmt(t.date)+' &middot; '+clock(t.time)+' &middot; '+esc(t.care)+'</small><br><b>'+esc(t.title)+'</b>'+(t.done?' &middot; Completed':t.mine?' &middot; Mine':'')+'</div></div>').join('')||'<p>No tasks this week.</p>'))
+   (rows.map(t=>'<div class="item"><div><small>'+fmt(t.date)+' &middot; '+clock(t.time)+' &middot; '+esc(t.care)+'</small><br><b>'+esc(t.title)+'</b>'+(t.done?' &middot; Completed':t.pending?' &middot; Pending':t.mine?' &middot; Mine':'')+'</div></div>').join('')||'<p>No tasks this week.</p>'))
  }catch(e){warn(e)}
 }
 function activityLog(){
@@ -202,7 +244,7 @@ function discussion(i,d){
  const t=s.tasks[i].repeat?atDate(s.tasks[i],d):s.tasks[i],thread=t.threads?.[d],r=thread?.request
  const args=i+',&quot;'+d+'&quot;'
  let actions=''
- if(!limited()&&!t.done){
+ if(!limited()&&!t.done&&!t.pending){
   if(r){
    actions='<p>'+who(r.from)+' asked '+who(r.to)+' to take over.</p>'
    for(const action of r.from===me?['withdraw']:r.to===me?['accept','decline']:[])
@@ -224,6 +266,27 @@ async function sendTeam(i,date,action,values={}){
   const result=await api('team',{...data,version:s.version})
   s=result.state;dlg.close();render();refreshAlerts();notify('Task updated')
  }catch(e){warn(e)}finally{busy=false}
+}
+function assignmentButtons(i,d,series=false){
+ const task=s.tasks[i],v=series?task:task.instances?.[d]||task
+ if(v.done||v.owner<0)return ''
+ const args=i+',&quot;'+d+'&quot;,'
+ const button=(title,action)=>btn(title,'sendTeam('+args+'&quot;'+action+'&quot;,{series:'+series+'})','soft spaced')
+ const status=v.pending?'Pending confirmation':'Confirmed'
+ let controls=''
+ if(!limited()){
+  if(v.pending&&v.owner===me)controls=button('Confirm','confirm')+button('Decline','deny')
+  else if(me===0||v.owner===me)controls=button(v.pending?'Withdraw assignment':me===0?'Revoke and reopen':'Release and reopen','release')
+ }
+ return '<div class="spaced"><b>'+status+'</b> &middot; '+who(v.owner)+(series?' · Entire series':'')+'<div class="line" style="flex-wrap:wrap">'+controls+'</div></div>'
+}
+function assignmentInbox(){
+ return s.tasks.flatMap((task,i)=>[task,...Object.values(task.instances||{})].map((v,n)=>{
+  if(!v?.pending||v.owner!==me)return ''
+  const d=n?Object.keys(task.instances)[n-1]:task.date
+  return '<section class="spaced"><strong>'+esc(task.title)+'</strong> · '+fmt(d)+' · '+clock(v.time??task.time)+
+   (task.repeat&&!n?' · '+repeats[task.repeat]:'')+'<p style="overflow-wrap:anywhere">'+esc(v.notes??task.notes)+'</p>'+assignmentButtons(i,d,!!task.repeat&&!n)+'</section>'
+ })).join('')
 }
 function pendingRequests(){
  return s.tasks.flatMap((t,i)=>Object.entries(t.threads||{}).filter(([,h])=>h.request?.to===me).map(([d])=>btn('Handoff request &middot; '+esc(t.title)+' &middot; '+fmt(d),'discussion('+i+',&quot;'+d+'&quot;)','full soft spaced'))).join('')
@@ -325,7 +388,7 @@ function face(i,w=36){
 function task(t){
  const i=t.index??s.tasks.indexOf(t),own=t.owner,d=t.done
  const args=t.slot?i+',&quot;'+t.slot+'&quot;':String(i),details=d?'completedTask('+args+')':t.slot?'oneDate('+args+')':'edit('+i+')'
- return `<div class="item">${btn(d?icon('check',16):'',d?details:'toggle('+args+')','check '+(d?'done':''),(d?'View completed task ':'Complete ')+t.title)}<span class="tile" style="background:${colors[t.cat]}">${icon(cats[t.cat],22)}</span>${btn('<span class="'+(d?'strike':'')+'">'+esc(t.title)+'</span><small class="'+(!d&&t.date<day()?'today':'')+'">'+when(t.date)+' · '+clock(t.time)+(t.repeat?' · ↻ '+repeats[t.repeat]:'')+'</small>'+(d&&t.completion?'<small>Completed by '+who(t.completion.by)+(t.completion.note?' &middot; View note':'')+'</small>':''),details,'task grow')}${own<0?limited()?'':btn('I can help','claim('+args+')','claim'):btn(face(own,29)+'<span>'+who(own)+'</span>',details,'person','Assigned to '+s.people[own])}</div>`
+ return `<div class="item">${t.pending?'<small>Pending</small>':btn(d?icon('check',16):'',d?details:'toggle('+args+')','check '+(d?'done':''),(d?'View completed task ':'Complete ')+t.title)}<span class="tile" style="background:${colors[t.cat]}">${icon(cats[t.cat],22)}</span>${btn('<span class="'+(d?'strike':'')+'">'+esc(t.title)+'</span><small class="'+(!d&&t.date<day()?'today':'')+'">'+when(t.date)+' · '+clock(t.time)+(t.repeat?' · ↻ '+repeats[t.repeat]:'')+'</small>'+(d&&t.completion?'<small>Completed by '+who(t.completion.by)+(t.completion.note?' &middot; View note':'')+'</small>':''),details,'task grow')}${own<0?limited()?'':btn('I can help','claim('+args+')','claim'):btn(face(own,29)+'<span>'+who(own)+'</span>',details,'person','Assigned to '+s.people[own])}</div>`
 }
 
 const repeats=['Does not repeat','Daily','Weekly','Monthly','Yearly']
@@ -349,7 +412,7 @@ function firstIndex(t,from){
 function atDate(t,d){
  const x=t.instances?.[d]
  if(x===null)return null
- return {...t,date:d,done:false,...x}
+ return {...t,date:d,done:false,...x,pending:(x||t).pending}
 }
 function project(tasks,view,focus,now){
  const rows=[]
@@ -403,6 +466,7 @@ function completedTask(i,d){
 }
 function toggle(i,d){
  const t=d?atDate(s.tasks[i],d):s.tasks[i]
+ if(t.pending)return d?oneDate(i,d):edit(i)
  if(t.done&&limited())return notify('Completed tasks cannot be reopened while planning is paused.')
  const body=t.done?'<p>Reopening removes this completion and its notes.</p>':
    area('Completion notes (optional)','',false)+'<small>Visible to everyone in this circle. Leave out sensitive details.</small>'
@@ -434,12 +498,12 @@ function viewOnly(t){modal(t.title,'<p>'+esc(t.notes||'No notes')+'</p><p>Planni
 function oneDate(i,d){
  if(limited())return discussion(i,d)
  const t=atDate(s.tasks[i],d)
- modal(t.title,discussionLink(i,d)+'<p class="quiet spaced">'+fmt(d,{weekday:'long',month:'long',day:'numeric',year:'numeric'})+' · '+repeats[t.repeat]+'</p>'+
- choose('Who can help?','owner',[[-1,'Open to anyone'],...currentMembers().map(([j,v])=>[j,j===me?v+' (you)':v])],t.owner)+
+ modal(t.title,assignmentButtons(i,d,!!t.pending&&!s.tasks[i].instances?.[d])+discussionLink(i,d)+'<p class="quiet spaced">'+fmt(d,{weekday:'long',month:'long',day:'numeric',year:'numeric'})+' · '+repeats[t.repeat]+'</p>'+
+ choose('Who can help?','owner',[[-1,'Open to anyone'],...currentMembers().filter(([j])=>me===0||j===me||j===t.owner).map(([j,v])=>[j,j===me?v+' (you)':v])],t.owner)+
  field('Time (optional)','time',t.time,'time','')+area('Notes (optional)',t.notes,false)+
  btn('Edit entire series','edit('+i+')','full soft')+
  btn('Skip this date','skipDate('+i+',&quot;'+d+'&quot;)','full danger'),
- 'Save this date only',v=>change(a=>Object.assign(instance(a.tasks[i],d),{owner:+v.owner,time:v.time,notes:v.text}),'Occurrence updated'))
+ 'Save this date only',v=>change(a=>{const item=Object.assign(instance(a.tasks[i],d),{owner:+v.owner,time:v.time,notes:v.text});assignmentStatus(item,t,me)},'Occurrence updated'))
 }
 function skipDate(i,d){
  modal('Skip this date?', '<p class="spaced">Only the occurrence on '+fmt(d)+' will be removed.</p>', 'Skip this date',()=>change(a=>{const t=a.tasks[i];t.instances??={};t.instances[d]=null},'Date skipped'))
@@ -453,6 +517,7 @@ function saveTask(a,i,d){
   else{retainHistory(a,old);delete item.threadId;delete item.threads}
  }
  if(repeat&&old?.done)item.instances={[d.date]:{done:true,owner:item.owner}}
+ assignmentStatus(item,old,me)
  a.tasks[i<0?a.tasks.length:i]=item
 }
 const list=(arr,empty='No tasks here yet.')=>arr.map(task).join('')||'<div class="empty">'+empty+'</div>'
@@ -464,12 +529,12 @@ function post(p,i){
 function heart(i){change(a=>{let p=a.posts[i];p.likes=p.likes.includes(me)?p.likes.filter(x=>x!==me):[...p.likes,me]})}
 function render(){
  const tasks=project(s.tasks,page,selected,day()).sort(sortTasks),open=tasks.filter(t=>!t.done),help=open.filter(t=>t.owner<0),today=open.filter(t=>t.date===day()),filtered=tasks.filter(inTab)
- $('nav').innerHTML=nav.map((x,i)=>btn(icon(x)+x,'go('+i+')',i===page?'on':'')).join('')
- $('#profile').innerHTML=btn(face(me,38)+icon('down',16),'profile()','','Profile and family settings')
+ $('nav').innerHTML=nav.map((x,i)=>btn(icon(x)+(x==='Family'?'Members':x),'go('+i+')',i===page?'on':'')).join('')
+ $('#profile').innerHTML=btn(face(me,38)+icon('down',16),'profile()','','Profile and circle settings')
  let add=btn(icon('plus')+'Add task','edit()','primary'),share=btn(icon('Updates')+'Share update','compose()','primary'),care=esc(s.care)
  if(limited())add=share=''
- const updates='<section><div class="row" style="margin-bottom:15px"><h2>Family updates</h2>'+ (page?share:btn('View all','go(3)','text'))+'</div>'+(s.posts.slice(0,page?undefined:2).map(post).join('')||'<div class="empty">Share a note about your latest visit.</div>')+'</section>'
- const family='<section><div class="row"><h2>Care circle</h2>'+btn('Manage','go(4)','text')+'</div><div class="line spaced"><div class="stack">'+currentMembers().slice(0,5).map(([i])=>face(i,39)).join('')+'</div><small style="margin-left:7px">'+currentMembers().length+' caring for '+care+'</small></div></section>'
+ const updates='<section><div class="row" style="margin-bottom:15px"><h2>Updates</h2>'+ (page?share:btn('View all','go(3)','text'))+'</div>'+(s.posts.slice(0,page?undefined:2).map(post).join('')||'<div class="empty">Share a note about your latest visit.</div>')+'</section>'
+ const family='<section><div class="row"><h2>Circle</h2>'+btn('Manage','go(4)','text')+'</div><div class="line spaced"><div class="stack">'+currentMembers().slice(0,5).map(([i])=>face(i,39)).join('')+'</div><small style="margin-left:7px">'+currentMembers().length+' of 15 members · '+care+'</small></div></section>'
  let html=''
  if(!page)html=`<div class="hero">${$('#land').innerHTML}<div class="eyebrow">${fmt(day(),{weekday:'long',month:'long',day:'numeric'})}</div><h1>Hi, ${esc(s.people[me].split(' ')[0])}!</h1><p>${today.length?today.length+' '+(today.length===1?'task':'tasks')+' for '+care+' today':'No open tasks for '+care+' today'}${help.length?' · '+help.length+' need'+(help.length===1?'s':'')+' a volunteer':''}</p><div class="line">${add}${limited()?'':btn(icon('Updates')+'Share update','compose()')}</div></div>
  ${overview(tasks)}<div class="grid"><div><section><div class="row"><h2>Upcoming tasks</h2>${btn('View all','go(1,filter)','text')}</div>${tabs()}${list(filtered.slice(0,5),'Nothing pending in this view.')}</section>${family}</div><div>${updates}</div></div>`
@@ -483,9 +548,9 @@ function render(){
   const circleAction=demo&&!s.practice&&!offlinePreview
    ?btn('Start your own circle','createCircle()','full soft spaced')
    :btn('Circle settings','profile()','full soft spaced')
-  html='<h1 class="spaced">'+care+'’s care circle</h1><section><div class="row"><h2>Family members</h2>'+(demo?btn('Switch view','profile()','soft'):me===0&&!limited()?btn('Invite member','inviteMember()','primary'):'')+'</div><p class="quiet spaced">'+(demo?(s.practice?'Practice circle · Saved in this browser only.':'Sample family · Switch members to try a handoff.'):'Only members of this circle can see the schedule and updates.')+'</p>'+currentMembers().map(([i])=>'<div class="item">'+face(i,44)+'<div class="grow"><b>'+memberName(i)+(i===me?' (you)':'')+'</b><br><small>'+open.filter(t=>t.owner===i).length+' open tasks</small></div>'+(!demo&&me===0&&i>0?btn('Remove','manageAccess('+i+')','danger','Remove '+s.people[i]):'')+(demo&&i!==me?btn('View as','switchTo('+i+')','soft'):'')+'</div>').join('')+circleAction+(!demo&&me===0?btn('Cancel unused invitations','manageAccess()','full quiet'):'')+'</section>'+familyReport(tasks)
+  html='<h1 class="spaced">'+care+'</h1><section><div class="row"><h2>Members</h2><small>'+currentMembers().length+'/15</small>'+(demo?btn('Switch view','profile()','soft'):me===0&&!limited()&&currentMembers().length<15?btn('Invite member','inviteMember()','primary'):'')+'</div><p class="quiet spaced">'+(demo?(s.practice?'Practice circle · Saved in this browser only.':'Sample family · Switch members to try a handoff.'):'Only members of this circle can see the schedule and updates.')+'</p>'+currentMembers().map(([i])=>'<div class="item">'+face(i,44)+'<div class="grow"><b>'+memberName(i)+(i===me?' (you)':'')+'</b><br><small>'+open.filter(t=>t.owner===i).length+' open tasks</small></div>'+(!demo&&me===0&&i>0?btn('Remove','manageAccess('+i+')','danger','Remove '+s.people[i]):'')+(demo&&i!==me?btn('View as','switchTo('+i+')','soft'):'')+'</div>').join('')+circleAction+(!demo&&me===0?btn('Cancel unused invitations','manageAccess()','full quiet'):'')+'</section>'+familyReport(tasks)
  }
- $('#main').innerHTML=circleTools()+pendingRequests()+trialBanner()+(page?'<div class="page">'+html+'</div>':html)+houseAd()+'<footer>'+btn(demo?(s.practice?'Practice circle · Switch member':'Sample family · Switch member or start fresh'):'Circle settings','profile()','quiet')+'</footer>'
+ $('#main').innerHTML=circleTools()+assignmentInbox()+pendingRequests()+trialBanner()+(page?'<div class="page">'+html+'</div>':html)+houseAd()+'<footer>'+btn(demo?(s.practice?'Practice circle · Switch member':'Sample family · Switch member or start fresh'):'Circle settings','profile()','quiet')+'</footer>'
 }
 function familyReport(tasks){let arr=tasks.filter(t=>t.date>=day()&&t.date<=day(6));return '<section><h2>Next 7 days</h2><p class="quiet spaced">'+arr.filter(t=>t.done).length+' completed · '+arr.filter(t=>!t.done&&t.owner<0).length+' need help</p>'+list(arr)+'</section>'}
 function shiftDate(n){selected=day(n,date(selected));render()}
@@ -513,7 +578,7 @@ const choose=(l,k,opts,n)=>'<label>'+l+'<select name="'+k+'">'+opts.map(([i,v])=
 function taskTitles(query=''){
  const normalize=v=>v.trim().replace(/\s+/g,' ').toLowerCase()
  const q=normalize(query),seen=new Set(),titles=[]
- for(const t of [...s.tasks].reverse()){
+ for(const t of s.tasks.slice().reverse().concat(ideas().map(title=>({title})))){
   const key=normalize(t.title)
   if(key&&!seen.has(key)&&key.includes(q)){seen.add(key);titles.push(t.title.trim())}
  }
@@ -523,8 +588,8 @@ function titleRows(q){
  return taskTitles(q).map(title=>'<button type="button" onclick="pickTitle(this)">'+esc(title)+'</button>').join('')||'<small>No matching tasks. You can use this new title.</small>'
 }
 function taskPicker(){
- const has=s.tasks.length>0
- return '<div id="reuse">'+field('What needs doing?','title','','text','required maxlength="100" autocomplete="off" placeholder="'+(has?'Choose below or type a new task':'Type a new task')+'" oninput="filterTitles(this)" onkeydown="titleKey(event)"')+(has?'<button type="button" id="historyToggle" aria-expanded="true" aria-controls="pastTitles" onclick="showTitles(!this.nextElementSibling.hidden)">'+icon('down',16)+'Reuse a task title</button><div id="pastTitles" role="group" aria-label="Existing and completed task titles">'+titleRows('')+'</div>':'')+'</div>'
+ const has=s.tasks.length>0||ideas().length>0
+ return '<div id="reuse">'+field('What needs doing?','title','','text','required maxlength="100" autocomplete="off" placeholder="'+(has?'Choose below or type a new task':'Type a new task')+'" oninput="filterTitles(this)" onkeydown="titleKey(event)"')+(has?'<button type="button" id="historyToggle" aria-expanded="true" aria-controls="pastTitles" onclick="showTitles(!this.nextElementSibling.hidden)">'+icon('down',16)+''+(ideas().length?'Task ideas and previous titles':'Reuse a task title')+'</button><div id="pastTitles" role="group" aria-label="Task suggestions">'+titleRows('')+'</div>':'')+'</div>'
 }
 function showTitles(hide){
  const box=$('#pastTitles')
@@ -557,7 +622,7 @@ function titleKey(e){
 function edit(i=-1,p=-1){
  if(limited())return i<0?notify('Planning is paused.'):discussion(i,s.tasks[i].date)
  const t=s.tasks[i]||{date:page===2?selected:day(),owner:-1,cat:5,notes:s.posts[p]?.text||''}
- modal(i<0?'Add task':t.repeat?'Edit series':'Task details',(i>=0&&!t.repeat?discussionLink(i):'')+(i<0?taskPicker():field('What needs doing?','title',t.title,'text','required maxlength="100" placeholder="e.g. Pick up groceries"'))+'<div class="line">'+field(t.repeat?'Starts on':'Date','date',t.date,'date','required min="1900-01-01" max="9999-12-31"')+field('Time (optional)','time',t.time,'time','')+'</div>'+choose('Repeat','repeat',repeats.map((r,j)=>[j,r]),t.repeat||0)+(t.repeat?'<p class="quiet">Changing the start date or frequency resets open dates and keeps completed history.</p>':'')+choose('Who can help?','owner',[[-1,'Open to anyone'],...currentMembers().map(([j,v])=>[j,j===me?v+' (you)':v])],t.owner)+choose('Category','cat',cats.map((v,j)=>[j,j===5?'Other':v]),t.cat)+area('Notes (optional)',t.notes,false)+(t.repeat?btn('Stop repeating','stopSeries('+i+')','danger full'):i>=0?btn('Delete task','removeItem("tasks",'+i+')'.replaceAll('"',"'"),'danger full'):''),
+ modal(i<0?'Add task':t.repeat?'Edit series':'Task details',(i>=0?assignmentButtons(i,t.date,!!t.repeat):'')+(i>=0&&!t.repeat?discussionLink(i):'')+(i<0?taskPicker():field('What needs doing?','title',t.title,'text','required maxlength="100" placeholder="e.g. Pick up groceries"'))+'<div class="line">'+field(t.repeat?'Starts on':'Date','date',t.date,'date','required min="1900-01-01" max="9999-12-31"')+field('Time (optional)','time',t.time,'time','')+'</div>'+choose('Repeat','repeat',repeats.map((r,j)=>[j,r]),t.repeat||0)+(t.repeat?'<p class="quiet">Changing the start date or frequency resets open dates and keeps completed history.</p>':'')+choose('Who can help?','owner',[[-1,'Open to anyone'],...currentMembers().filter(([j])=>me===0||j===me||j===t.owner).map(([j,v])=>[j,j===me?v+' (you)':v])],t.owner)+(me===0?'<small>Assigning another member asks them to confirm. Declined tasks reopen for anyone.</small>':'')+choose('Category','cat',cats.map((v,j)=>[j,j===5?'Other':v]),t.cat)+area('Notes (optional)',t.notes,false)+(t.repeat?btn('Stop repeating','stopSeries('+i+')','danger full'):i>=0?btn('Delete task','removeItem("tasks",'+i+')'.replaceAll('"',"'"),'danger full'):''),
  i<0?'Add task':'Save changes',d=>change(a=>{saveTask(a,i,d);if(page===1){filter=0;searchTerm='';due='all'};if(page===2)selected=d.date},i<0?'Task added':'Task updated'))
 }
 function removeItem(k,i){modal('Delete this '+(k==='tasks'?'task':'update')+'?','<p class="spaced">This removes it for the whole circle.</p>','Delete',()=>change(a=>a[k].splice(i,1),'Removed'))}
@@ -578,22 +643,49 @@ async function manageBilling(){
 }
 function profile(){
  if(demo)return modal(s.practice?'Practice circle':'Sample family',infoLink()+s.people.map((_,i)=>btn(face(i)+memberName(i),'switchTo('+i+')','full soft')).join('')+(s.practice?btn('Add a practice member','practiceMember()','primary full spaced'):btn('Create a practice circle','practiceCircle()','primary full spaced'))+btn('Exit sample','location.reload()','full soft')+btn('Reset sample data','resetSample()','full quiet'))
- modal('Your circle',btn('My circles','circlesMenu()','soft full')+infoLink()+restorePlay()+'<p>Signed in as '+memberName(me)+'</p>'+(me===0&&!limited()?btn('Invite member','inviteMember()','primary full spaced'):'')+(me===0&&(!trial||trial.linked)?btn('Manage billing','manageBilling()','full soft spaced'):'')+btn('Sign out','logout()','full soft spaced'))
+ modal('Your circle',btn('My circles','circlesMenu()','soft full')+infoLink()+restorePlay()+'<p>Signed in as '+memberName(me)+'</p>'+(me===0&&!limited()&&currentMembers().length<15?btn('Invite member','inviteMember()','primary full spaced'):'')+(me===0&&(!trial||trial.linked)?btn('Manage billing','manageBilling()','full soft spaced'):'')+btn('Sign out','logout()','full soft spaced'))
 }
 function resetSample(){modal('Reset the sample family?','<p>This will clear sample changes on this device.</p>','Reset sample',()=>{store.removeItem(sampleKey());store.removeItem('fbWho');showSample()})}
 function showSample(){if(store.temporary)syncStatus('Device storage unavailable. Changes will last only until you close this page.');demo=true;s=validSample();if(offlinePreview){directory=sampleAgenda().map((v,i)=>({care:v.care,id:String(i),slot:0}));activeCircle=String(sampleSlot)}switchTo(s.people[Number(store.fbWho)]?Number(store.fbWho):0)}
 function createCircle(){if(demo)location.reload();else setup()}
+const templates=[
+ ['Custom','◎',[]],
+ ['Family care','♡',['Drive to an appointment','Set a medication reminder','Plan a visit']],
+ ['Couples','☀',['Plan meals','Pay bills','Shop for groceries']],
+ ['Roommates','⌂',['Clean the kitchen','Take out recycling','Restock supplies']],
+ ['Co-parenting','★',['Pick up from school','Pack sports gear','Confirm the weekend schedule']],
+ ['Pet care','🐾',['Feed the cat','Walk the dog','Book a vet visit']],
+ ['Friends','✈',['Book a trip','Plan a party','Reserve a table']],
+ ['Small teams','💼',['Assign project work','Check a deadline','Cover a shift']],
+ ['Volunteers','🌱',['Collect donations','Staff the welcome desk','Set up an event']],
+ ['Home projects','🔧',['Compare renovation quotes','Book movers','Schedule maintenance']]
+]
+function examples(){
+ return '<section class="examples"><h2>What could you do together?</h2><p>Create a private circle for each group. Assign tasks, set reminders and share updates. If plans change, ask another member to take over.</p><div class="uses">'+templates.slice(1).map(([label,mark,tasks])=>'<div><strong><span aria-hidden="true">'+mark+'</span> '+label+'</strong><p>'+tasks.join(' · ')+'</p></div>').join('')+'</div></section>'
+}
+function circleFields(){
+ return '<label>Circle template<select name="category" onchange="chooseTemplate(this)">'+templates.map(([label])=>'<option>'+label+'</option>').join('')+'</select></label><p class="quiet" id="suggestions">Start with a blank circle or choose a template for task ideas.</p><label>Circle icon<select name="mark">'+templates.map(([label,mark])=>'<option value="'+mark+'">'+mark+' '+label+'</option>').join('')+'</select></label>'+field('Circle name','care','','text','required maxlength="46" placeholder="e.g. Maple Street or Weekend crew"')
+}
+function chooseTemplate(input){
+ const [,mark,tasks]=templates[input.selectedIndex]
+ input.form.elements.mark.value=mark
+ $('#suggestions').textContent=tasks.length?'Task ideas · '+tasks.join(' · '):'Start with a blank circle.'
+}
+function circleLabel(d){return [d.mark,d.care].filter(Boolean).join(' ')}
+function ideas(){return templates.find(([label])=>label===s.category)?.[2]||[]}
 function practiceCircle(){
  if(!demo)return
- modal('Create a practice circle','<p>This replaces sample changes on this device. Use fictional names.</p>'+field('Your first name','name')+field('Who are you supporting?','care','Mom'),'Create practice circle',d=>{
-  const next={care:d.care,people:[d.name],tasks:[],posts:[],practice:true}
+ modal('Create a practice circle','<p>This replaces sample changes on this device. Use fictional names.</p>'+field('Your first name','name')+circleFields(),'Create practice circle',d=>{
+  const next={category:d.category,care:circleLabel(d),people:[d.name],tasks:[],posts:[],practice:true}
   store[sampleKey()]=JSON.stringify(next)
   s=next
+  if(offlinePreview)directory[sampleSlot].care=next.care
   switchTo(0)
  })
 }
 function practiceMember(){
  if(!demo||!s.practice)return
+ if(currentMembers().length>=15)return notify('This circle already has 15 members.')
  modal('Add a practice member',field('First name','name'),'Add member',d=>change(a=>a.people.push(d.name),'Practice member added'))
 }
 async function logout(){
@@ -602,8 +694,8 @@ async function logout(){
  const {error}=await authClient.auth.signOut({scope:'local'})
  if(error)warn(error);else location.replace('/')
 }
-function landing(title,copy,actions){
- $('#main').innerHTML='<div class="hero welcome">'+$('#land').innerHTML+'<div class="eyebrow">EVERYDAY · FAMILYBRIDGE</div><h1>'+title+'</h1><p style="max-width:360px">'+copy+'</p><div class="line" style="flex-wrap:wrap">'+actions+infoLink()+'</div><small>By continuing, you agree to the Terms of Use.</small></div>'
+function landing(title,copy,actions,showExamples=false){
+ $('#main').innerHTML='<div class="hero welcome">'+$('#land').innerHTML+'<div class="eyebrow">EVERYDAY CIRCLES</div><h1>'+title+'</h1><p style="max-width:360px">'+copy+'</p><div class="line" style="flex-wrap:wrap">'+actions+infoLink()+'</div><small>By continuing, you agree to the Terms of Use.</small></div>'+(showExamples?examples():'')
 }
 const googleButton=()=>btn('Continue with Google','continueWithGoogle(this)','full soft spaced')
 let exchangingGoogle=false
@@ -682,26 +774,27 @@ function trialBanner(){
 }
 let membership={plus:false,checkout:false}
 function showPlus(){
- if(androidPlay)return modal('FamilyBridge Plus','<p>One care circle. Invited members join free. Google Play shows the price in your currency before you confirm. Payment starts immediately and renews every month or year until canceled in Google Play. After cancellation you keep access until the paid period ends. Cancellation does not automatically issue a refund.</p>'+termsPanel+btn('Review monthly plan', "startPlay('monthly')",'primary full spaced')+btn('Review annual plan',"startPlay('yearly')",'soft full spaced')+restorePlay())
- const prices='<p>One organizer pays for the entire care circle. Invited members can join and participate for free.</p>'
- const buttons=(trial?trial.checkout:membership.checkout)?
+ if(androidPlay)return modal('FamilyBridge Plus','<p>Up to three circles, each with 15 people including you. Invited members join free. Google Play shows the price in your currency before you confirm. Payment starts immediately and renews every month or year until canceled in Google Play. After cancellation you keep access until the paid period ends. Cancellation does not automatically issue a refund.</p>'+termsPanel+btn('Review monthly plan', "startPlay('monthly')",'primary full spaced')+btn('Review annual plan',"startPlay('yearly')",'soft full spaced')+restorePlay())
+ const prices='<p>Organize up to three circles with 15 people each, including you. Invited members can join and participate for free.</p>'
+ const buttons=(me===0&&trial?trial.checkout:membership.checkout)?
   btn('Monthly · $4.99 USD',"checkout('monthly',this)",'primary full spaced')+
   btn('Yearly · $49.99 USD',"checkout('yearly',this)",'soft full spaced'):
   '<p>Checkout is currently unavailable. You can still join with an invitation.</p>'
- modal('FamilyBridge Plus',prices+((trial??membership).live?'<p>Payment starts immediately. Your plan renews automatically until canceled. Cancel in Circle settings before renewal. Access continues through the paid period. Cancellation does not automatically refund a payment.</p>':(trial??membership).checkout?'<p>Test mode - No real payments</p>':'')+termsPanel+buttons+((trial??membership).linked?btn('Manage billing','manageBilling()','full soft spaced'):'')+btn('Refresh membership','location.reload()','full quiet'))
+ modal('FamilyBridge Plus',prices+((me===0&&trial?trial:membership).live?'<p>Payment starts immediately. Your plan renews automatically until canceled. Cancel in Circle settings before renewal. Access continues through the paid period. Cancellation does not automatically refund a payment.</p>':(me===0&&trial?trial:membership).checkout?'<p>Test mode - No real payments</p>':'')+termsPanel+buttons+((me===0&&trial?trial:membership).linked?btn('Manage billing','manageBilling()','full soft spaced'):'')+btn('Refresh membership','location.reload()','full quiet'))
 }
 async function checkout(interval,button){
  button.disabled=true
  try{
-  const {url}=await api('checkout',{interval,live:(trial??membership).live===true})
+  const {url}=await api('checkout',{interval,live:(me===0&&trial?trial:membership).live===true})
   if(!url?.startsWith('https://checkout.stripe.com/'))throw Error('Checkout unavailable.')
   location.assign(url)
  }catch(e){warn(e)}finally{button.disabled=false}
 }
 function setup(code,start=false){
  if(!code&&!membership.plus&&!(start&&membership.eligible))return showPlus()
- modal(code?'Confirm invitation':start?'Try Plus for 14 days':'Create care circle', careWarning+termsPanel+sharingNotice+permissionCheck+(start?'<p>Create one circle. No card required and no automatic charge. After 14 days, upgrade to keep planning. You can still view your circle and finish tasks.</p>':'')+(code?'<p>Accept only if you know the organizer. Members can see your name and contributions.</p>':'')+field('Your first name','name')+(code?'':field('Who are you supporting?','care','Mom')),code?'Accept invitation':start?'Start trial and create circle':'Create circle',async d=>{
+ modal(code?'Confirm invitation':start?'Try Plus for 14 days':'Create circle', careWarning+termsPanel+sharingNotice+permissionCheck+(start?'<p>Create one circle with up to 15 people including you. No card required and no automatic charge. After 14 days, upgrade to keep planning. You can still view your circle and finish tasks.</p>':'')+(code?'<p>Accept only if you know the organizer. Members can see your name and contributions.</p>':'')+field('Your first name','name')+(code?'':circleFields()),code?'Accept invitation':start?'Start trial and create circle':'Create circle',async d=>{
   let result
+  if(!code)d.care=circleLabel(d)
   try{result=await api(code?'join':start?'startTrial':'create',{...d,code})}catch(e){
    if(e.status!==410)throw e
    store.removeItem(inviteKey)
@@ -710,13 +803,13 @@ function setup(code,start=false){
   }
   store.removeItem(inviteKey)
   openCircle(result)
-  if(code)notify('You joined the family circle.')
+  if(code)notify('You joined the circle.')
  })
 }
 function openCircle(a){accountPaid=null;activeCircle=a.circle||'';directory=a.circles||[];googlePlan=!!a.google;trial=a.trial??null;syncStatus();s=a.state;me=a.me;demo=false;updatePromo();go(0);refreshAlerts()}
-async function inviteMember(){try{let {code}=await api('invite');modal('Invite a family member','<p class="spaced">Anyone with this link can join and see existing notes. Share this single-use link privately with someone you trust. It expires in 24 hours and grants access to the entire circle.</p>'+field('Invitation','link',siteOrigin()+'/#invite='+code,'text','readonly onclick="this.select()"'),'Copy link',async d=>{await navigator.clipboard.writeText(d.link);dlg.close();notify('Link copied')})}catch(e){warn(e)}}
+async function inviteMember(){try{let {code}=await api('invite');modal('Invite a member','<p class="spaced">Invitations do not reserve places. Up to 15 people can belong to this circle, including you. Anyone with this link can join and see existing notes. Share this single-use link privately with someone you trust. It expires in 24 hours and grants access to the entire circle.</p>'+field('Invitation','link',siteOrigin()+'/#invite='+code,'text','readonly onclick="this.select()"'),'Copy link',async d=>{await navigator.clipboard.writeText(d.link);dlg.close();notify('Link copied')})}catch(e){warn(e)}}
 async function init(){
- if(offlinePreview)return landing('Care, together.','Explore FamilyBridge with a sample family. Changes stay on this device.',btn('Try a sample family','showSample()','primary'))
+ if(offlinePreview)return landing('Get things done together.','Explore EveryDay Circles with a sample family. Changes stay on this device.',btn('Try a sample family','showSample()','primary'),true)
  try{
   const callbackError=/(?:[?#&])error(?:_code)?=/.test((location.search||'')+(location.hash||''))
   let recovering=false,ready=false
@@ -737,9 +830,9 @@ async function init(){
 
   const invite=store.getItem(inviteKey)
   if(!identity)clearAlerts()
-  if(!identity)return landing(invite?'You’re invited':'Care, together.',invite?'Sign in to join your family’s care circle.':'Share tasks, plan visits and keep your family in the loop.',
+  if(!identity)return landing(invite?'You’re invited':'Get things done together.',invite?'Sign in to join your circle.':'Share responsibilities and stay connected with family, friends, roommates and teams.',
    btn('Log in with email','emailAuth()','primary')+btn('Register with email','emailAuth(true)')+
-   googleButton()+btn('Try a sample family','showSample()','soft'))
+   googleButton()+btn('Try a sample family','showSample()','soft'),!invite)
   const result=await api('read')
   if(recovering)return
   if(result.state){
@@ -751,7 +844,7 @@ async function init(){
     try{membership=await api('membership')}catch{membership.unavailable=true}
    }
    if(recovering)return
-   landing(invite?'You have an invitation':'Get started',invite?'Review your invitation to join your family.':membership.plus?'FamilyBridge Plus · Create one care circle or join with an invitation.':membership.eligible?'Join for free or start a 14-day Plus trial to create one circle. No card required.':'Join a care circle for free with an invitation. Only Plus organizers can create a circle.',
+   landing(invite?'You have an invitation':'Get started',invite?'Review your invitation to join your circle.':membership.plus?'FamilyBridge Plus · Create up to three circles or join with an invitation.':membership.eligible?'Join for free or start a 14-day Plus trial to create one circle. No card required.':'Join a circle for free with an invitation. Only Plus organizers can create a circle.',
     restorePlay()+(membership.linked&&!invite?btn('Manage billing','manageBilling()','soft'):'')+(membership.eligible&&!invite?btn('Start 14-day free trial','setup(null,true)','primary'):'')+(invite?'':membership.plus?btn('Create a circle','setup()','primary'):btn('Explore Plus','showPlus()','soft'))+
     btn(invite?'Review invitation':'Join an existing circle','joinExistingCircle()',invite?'primary':'soft')+
     btn('Sign out','logout()','soft')+(invite?btn('Dismiss invitation',"store.removeItem(inviteKey);location.reload()",'soft'):''))
